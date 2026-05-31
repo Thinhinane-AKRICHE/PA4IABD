@@ -143,8 +143,4 @@ logs/
 .env.*.local
 backend/.env
 .env
-<<<<<<< HEAD
-backend/.env
-.env
-=======
->>>>>>> bb742b0 (Remove .env from git tracking)
+

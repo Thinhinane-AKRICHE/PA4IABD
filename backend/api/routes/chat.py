@@ -50,14 +50,16 @@ async def chat(
         result = agent.chat(
             message=request.message,
             user_id=user_id,
-            thread_id=request.thread_id
+            thread_id=request.thread_id,
+            model_provider=request.model_provider
         )
         
         return ChatResponse(
             response=result["response"],
             thread_id=result["thread_id"],
             tools_used=result.get("tools_used", []),
-            user_id=user_id
+            user_id=user_id,
+            model_provider=result.get("model_provider", request.model_provider)
         )
         
     except Exception as e:
