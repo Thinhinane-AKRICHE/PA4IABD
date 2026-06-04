@@ -6,16 +6,13 @@ WORKDIR /app
 COPY package*.json ./
 
 # Installer les dépendances
-RUN npm ci
+RUN npm install
 
 # Copier le reste du code
 COPY . .
 
-# Build de l'application Next.js
-RUN npm run build
-
 # Exposer le port
 EXPOSE 3000
 
-# Commande de démarrage
-CMD ["npm", "start"]
+# Mode développement (hot reload) au lieu du mode production
+CMD ["npm", "run", "dev"]

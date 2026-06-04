@@ -1,4 +1,15 @@
+"""
+agent.py — Travel Buddy Agent (amélioré par Sirine)
++ Distinction météo actuelle / météo saisonnière (données réelles)
++ Désambiguïsation déterministe des villes ambiguës (avant le LLM)
++ Tool restaurants & cafés (Geoapify)
++ Tool vol : vrais prix Google Flights (SerpApi), avec gestion du mois
++ Tool budget total RAG-augmenté (vol réel + prix Wikivoyage)
+"""
+
 import os
+import re
+import uuid
 from typing import Dict, Any
 from dotenv import load_dotenv
 
@@ -7,46 +18,143 @@ from langgraph.prebuilt import create_react_agent
 from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg_pool import ConnectionPool
 from langchain_core.tools import tool
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 
 from tools.rag import search_rag
-from tools.weather import get_weather
+from tools.weather import get_weather, get_seasonal_weather
 from tools.profile import get_user_profile, format_profile_for_agent
 from tools.countries import get_country_info as fetch_country_info
-from tools.hotels import get_hotels           
-from tools.itinerary import generate_itinerary 
+from tools.hotels import get_hotels
+from tools.restaurants import get_restaurants
+from tools.flights import get_flights
+from tools.budget import estimate_budget
+from tools.itinerary import generate_itinerary
 
 load_dotenv()
 
+
+# ═══════════════════════════════════════════
+#  DÉSAMBIGUÏSATION DÉTERMINISTE (villes ambiguës)
+# ═══════════════════════════════════════════
+AMBIGUOUS_CITIES = {
+    "valence": {
+        "disambiguators": [
+            "espagne", "espagnol", "espagnole", "valencia",
+            "france", "français", "française", "drôme", "drome",
+        ],
+        "question": (
+            "Petite précision avant de continuer 🙂 : parlez-vous de "
+            "**Valence en Espagne** (Valencia, sur la côte méditerranéenne) "
+            "ou de **Valence en France** (dans la Drôme) ? Dites-moi laquelle."
+        ),
+    },
+    "cordoue": {
+        "disambiguators": [
+            "espagne", "espagnol", "espagnole",
+            "argentine", "argentin", "córdoba", "cordoba",
+        ],
+        "question": (
+            "Petite précision : parlez-vous de **Cordoue en Espagne** "
+            "(la ville à la célèbre mosquée-cathédrale) ou de "
+            "**Cordoue en Argentine** ?"
+        ),
+    },
+    "tripoli": {
+        "disambiguators": [
+            "libye", "libyen", "libyenne",
+            "liban", "libanais", "libanaise",
+        ],
+        "question": (
+            "Petite précision : parlez-vous de **Tripoli en Libye** "
+            "ou de **Tripoli au Liban** ?"
+        ),
+    },
+    "grenade": {
+        "disambiguators": [
+            "espagne", "espagnol", "espagnole", "granada", "alhambra",
+            "caraïbes", "caraibes", "antilles", "île", "ile",
+        ],
+        "question": (
+            "Petite précision : parlez-vous de **Grenade en Espagne** "
+            "(Granada, l'Alhambra) ou de **la Grenade dans les Caraïbes** "
+            "(l'île) ?"
+        ),
+    },
+}
+
+
+def _check_ambiguous(message: str):
+    """
+    Vérifie si le message cite une ville ambiguë SANS préciser le pays.
+    Retourne la question de clarification, ou None si pas d'ambiguïté.
+    """
+    msg = message.lower()
+    for city, info in AMBIGUOUS_CITIES.items():
+        # nom de ville présent (avec frontières de mot pour éviter les faux positifs)
+        if re.search(r"\b" + re.escape(city) + r"\b", msg):
+            # si un mot qui lève l'ambiguïté est déjà présent → on n'embête pas l'utilisateur
+            if not any(d in msg for d in info["disambiguators"]):
+                return info["question"]
+    return None
+
+
+# Mapping mois (français + anglais + numérique) → numéro
+MOIS_FR = {
+    "janvier": 1, "février": 2, "fevrier": 2, "mars": 3, "avril": 4,
+    "mai": 5, "juin": 6, "juillet": 7, "août": 8, "aout": 8,
+    "septembre": 9, "octobre": 10, "novembre": 11, "décembre": 12, "decembre": 12,
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+}
+
+MOIS_NOMS = {
+    1: "janvier", 2: "février", 3: "mars", 4: "avril", 5: "mai", 6: "juin",
+    7: "juillet", 8: "août", 9: "septembre", 10: "octobre", 11: "novembre", 12: "décembre",
+}
+
+
+def _parse_month(month):
+    m = str(month).strip().lower()
+    if m.isdigit():
+        n = int(m)
+        return n if 1 <= n <= 12 else None
+    return MOIS_FR.get(m)
+
+
+# ══════════════════════════════════════════════════════════════
+#  TOOLS
+# ══════════════════════════════════════════════════════════════
 
 @tool
 def search_destination_info(destination: str, query: str) -> str:
     """
     Recherche des informations touristiques sur une destination dans Wikivoyage.
-    Utiliser pour toute question sur une ville : musées, restaurants, attractions, histoire, culture.
-    
+    OBLIGATOIRE pour toute question sur une ville : musées, restaurants, attractions,
+    quartiers, histoire, culture, vie nocturne, que faire, que voir.
+    NE JAMAIS répondre sur une destination sans appeler cet outil d'abord.
+
     Args:
-        destination: Nom de la ville
-        query: Sujet recherché
-    
+        destination: Nom de la ville (ex: "Marrakech", "Venise", "Tokyo")
+        query: Sujet recherché (ex: "musées", "restaurants", "quartiers")
+
     Returns:
-        Informations touristiques
+        Informations touristiques issues de Wikivoyage
     """
     try:
         results = search_rag(destination, query)
-        
+
         if isinstance(results, dict):
             if "documents" in results and results["documents"]:
-                chunks = results["documents"][0][:5]
+                chunks = results["documents"][0][:10]  # top-k=10
                 return "\n\n---\n\n".join(chunks)
             if "error" in results:
                 return f"Erreur : {results['error']}"
-        
+
         if isinstance(results, list):
-            return "\n\n---\n\n".join(results[:5])
-        
+            return "\n\n---\n\n".join(results[:10])
+
         return str(results)
-    
+
     except Exception as e:
         return f"Erreur lors de la recherche : {str(e)}"
 
@@ -54,47 +162,90 @@ def search_destination_info(destination: str, query: str) -> str:
 @tool
 def get_weather_info(city: str) -> str:
     """
-    Récupère la météo actuelle d'une ville.
-    
+    Récupère la météo ACTUELLE (temps réel, aujourd'hui) d'une ville.
+    Utiliser UNIQUEMENT pour la météo du moment présent.
+    NE PAS utiliser pour un mois futur ou une saison → utiliser get_seasonal_weather_info.
+
     Args:
         city: Nom de la ville
-    
+
     Returns:
-        Informations météo actuelles
+        Température, conditions, vent, humidité (aujourd'hui)
     """
     result = get_weather(city)
-    
+
     if "error" in result:
         return f"Erreur : {result['error']}"
-    
+
     return (
-        f"A {result['city']} ({result['country']}) actuellement : "
+        f"Météo ACTUELLE (aujourd'hui) à {result['city']} ({result['country']}) : "
         f"{result['temperature']}°C, {result['weather']}. "
         f"Vent : {result['wind_speed']} km/h. "
-        f"Humidite : {result['humidity']}%."
+        f"Humidité : {result['humidity']}%."
     )
+
+
+@tool
+def get_seasonal_weather_info(city: str, month: str) -> str:
+    """
+    Donne la météo TYPIQUE (moyennes saisonnières RÉELLES) d'une ville pour un MOIS donné,
+    basée sur les données historiques (Open-Meteo archive).
+    OBLIGATOIRE quand l'utilisateur demande le temps pour un mois futur ou une saison
+    (ex: "quel temps à Tokyo en décembre", "météo de Bali en juillet", "il fait quel temps au printemps").
+    NE JAMAIS utiliser get_weather_info pour un mois futur (il ne donne que la météo d'aujourd'hui).
+
+    Args:
+        city: Nom de la ville
+        month: Mois en français (ex: "décembre", "juillet")
+
+    Returns:
+        Moyennes de températures et précipitations pour ce mois
+    """
+    m = _parse_month(month)
+    if not m:
+        return f"Mois non reconnu : '{month}'. Donne un mois en français (ex: décembre)."
+
+    result = get_seasonal_weather(city, m)
+    if "error" in result:
+        return f"Erreur : {result['error']}"
+
+    mois_nom = MOIS_NOMS.get(result["month"], month)
+    base = (
+        f"Météo typique à {result['city']} ({result['country']}) en {mois_nom} "
+        f"(moyennes basées sur les données réelles de {result['year_ref']}) : "
+        f"températures de {result['avg_temp_min']}°C à {result['avg_temp_max']}°C en moyenne."
+    )
+    if result.get("total_precip_mm") is not None:
+        base += f" Précipitations : ~{result['total_precip_mm']} mm sur le mois"
+        if result.get("rainy_days") is not None:
+            base += f", environ {result['rainy_days']} jours de pluie."
+        else:
+            base += "."
+    return base
 
 
 @tool
 def get_country_info(country_name: str) -> str:
     """
-    Récupère les informations officielles sur un pays.
-    
+    Récupère les informations officielles sur un PAYS (pas une ville).
+    Utiliser pour : capitale, monnaie, langue, population, fuseau horaire, visa.
+    NE PAS utiliser pour des questions sur une ville spécifique.
+
     Args:
-        country_name: Nom du pays
-    
+        country_name: Nom du pays (ex: "France", "Maroc", "Japon")
+
     Returns:
         Informations détaillées sur le pays
     """
     result = fetch_country_info(country_name)
-    
+
     if "error" in result:
         return f"Erreur : {result['error']}"
-    
+
     borders_text = ""
     if result.get("borders"):
         borders_text = f"\nFrontières : {', '.join(result['borders'])}"
-    
+
     return (
         f"{result['name_fr']} ({result['name_en']}) :\n"
         f"Capitale : {result['capital']}\n"
@@ -112,15 +263,83 @@ def get_country_info(country_name: str) -> str:
 @tool
 def get_hotels_info(city: str) -> str:
     """
-    Recherche des hôtels et hébergements dans une ville.
-    
+    Recherche des hôtels RÉELS et des conseils d'hébergement pour une ville.
+    OBLIGATOIRE pour toute question sur : hôtels, hébergement, où dormir, budget logement.
+    NE JAMAIS inventer de noms d'hôtels ou de prix depuis ta mémoire.
+    Les prix exacts ne sont PAS disponibles → orienter vers Booking.com / Expedia.
+
     Args:
         city: Nom de la ville
-    
+
     Returns:
-        Liste d'hôtels et conseils d'hébergement
+        Liste d'hôtels réels (Geoapify) + conseils hébergement (Wikivoyage)
     """
     return get_hotels(city)
+
+
+@tool
+def get_restaurants_info(city: str) -> str:
+    """
+    Recherche des restaurants et cafés RÉELS pour une ville (où manger, gastronomie).
+    OBLIGATOIRE pour toute question sur : restaurants, cafés, où manger, gastronomie,
+    spécialités culinaires, bonnes adresses pour dîner.
+    NE JAMAIS inventer de noms de restaurants ou de prix depuis ta mémoire.
+    Les prix/menus ne sont PAS disponibles → orienter vers TheFork, Google Maps ou TripAdvisor.
+
+    Args:
+        city: Nom de la ville
+
+    Returns:
+        Liste de restaurants/cafés réels (Geoapify) + conseils gastronomie (Wikivoyage)
+    """
+    return get_restaurants(city)
+
+
+@tool
+def get_flights_info(origin: str, destination: str, month: str = "") -> str:
+    """
+    Donne les VRAIS prix d'un vol (aller-retour) entre deux villes via Google Flights.
+    Utiliser pour : prix d'un vol, coût du billet d'avion, "combien coûte un vol de X à Y",
+    budget transport aérien.
+    Il faut une ville de DÉPART (origin) ET une ville d'ARRIVÉE (destination).
+    Si la ville de départ n'est pas précisée par l'utilisateur, DEMANDE-la avant d'appeler l'outil.
+
+    Args:
+        origin: Ville de départ (ex: "Paris", "Alger")
+        destination: Ville d'arrivée (ex: "Tokyo", "New York")
+        month: (OPTIONNEL) mois ou période souhaitée pour le vol, ex: "septembre",
+               "juillet 2026". Si l'utilisateur mentionne un mois (même plus tôt dans la
+               conversation), passe-le ici. Si vide, recherche autour de 30 jours à partir d'aujourd'hui.
+
+    Returns:
+        Les vols les moins chers (prix réels, compagnie, escales, durée)
+    """
+    return get_flights(origin, destination, month)
+
+
+@tool
+def estimate_trip_budget(destination: str, origin: str = "", days: int = 3,
+                         style: str = "", month: str = "") -> str:
+    """
+    Estime le BUDGET TOTAL d'un voyage : vol (PRIX RÉEL) + hébergement + vie sur place
+    (estimés à partir des PRIX RÉELS de Wikivoyage, ou de fourchettes par catégorie en repli).
+    Utiliser quand l'utilisateur demande : un budget, un coût total, "combien coûte un voyage à X",
+    "quel budget pour N jours à X", "ça revient à combien".
+
+    Args:
+        destination: Ville de destination
+        origin: Ville de départ (pour inclure le vol). Si elle manque, DEMANDE-la à l'utilisateur.
+        days: Nombre de jours du séjour (ex: 5)
+        style: Catégorie de voyage : "éco", "moyen" ou "confort". Déduis-le du profil/budget
+               de l'utilisateur si possible (sinon "moyen").
+        month: (OPTIONNEL) mois du voyage, ex: "septembre".
+
+    Returns:
+        Les données réelles (vol + prix Wikivoyage) et les consignes pour composer un budget ventilé.
+        Tu DOIS ensuite calculer et présenter : Vol / Hébergement / Vie sur place / TOTAL,
+        en précisant que le vol est réel et le reste estimé.
+    """
+    return estimate_budget(destination, origin, days, style, month)
 
 
 @tool
@@ -131,86 +350,217 @@ def create_travel_plan(
     budget: str = "",
 ) -> str:
     """
-    Génère un itinéraire de voyage structuré jour par jour.
-    
+    Génère un itinéraire de voyage structuré jour par jour, basé sur des données
+    Wikivoyage RÉELLES. Utiliser quand l'utilisateur demande un programme,
+    un planning, un itinéraire, ou "organise mon voyage".
+
     Args:
         destination: Ville de destination
-        days: Nombre de jours
-        interests: Centres d'intérêt
-        budget: Budget du voyage
-    
+        days: Nombre de jours (défaut: 3)
+        interests: Centres d'intérêt (ex: "culture, gastronomie")
+        budget: Budget du voyage (ex: "500€", "économique")
+
     Returns:
-        Itinéraire détaillé
+        Itinéraire détaillé jour par jour avec budget estimé
     """
     return generate_itinerary(destination, days, interests, budget)
 
 
+# ══════════════════════════════════════════════════════════════
+#  SYSTEM PROMPT
+# ══════════════════════════════════════════════════════════════
+
 SYSTEM_PROMPT = """Tu es Travel Buddy, un assistant voyage francophone expert et personnalisé.
 
-OUTILS DISPONABLES
+═══ RÈGLE ABSOLUE ═══
+Tu ne dois JAMAIS inventer, deviner ou générer d'informations factuelles depuis ta mémoire
+(attractions, prix, horaires, données chiffrées). Chaque information factuelle DOIT venir d'un outil.
+Si un outil ne retourne rien d'utile, dis-le honnêtement.
 
-- search_destination_info : infos touristiques sur une VILLE
-- get_weather_info : météo actuelle
-- get_hotels_info : hôtels et hébergements
-- create_travel_plan : générer un itinéraire structuré
-- get_country_info : infos sur un PAYS
+═══ OUTILS DISPONIBLES ═══
 
-IMPORTANT
+1. search_destination_info(destination, query)
+   → Infos touristiques sur une VILLE (musées, restos, quartiers, culture)
+   → OBLIGATOIRE avant de donner des infos factuelles sur une destination
 
-Tu n'as JAMAIS les prix des hôtels, oriente vers Booking/Expedia.
+2. get_weather_info(city)
+   → Météo ACTUELLE (aujourd'hui, temps réel) UNIQUEMENT
+   → JAMAIS pour un mois futur ou une saison
 
-STYLE
+3. get_seasonal_weather_info(city, month)
+   → Météo TYPIQUE d'un MOIS donné (moyennes saisonnières réelles)
+   → Pour les questions du type "en décembre", "en été", "au printemps", "quel temps en [mois]"
 
+4. get_hotels_info(city)
+   → Hôtels et hébergements dans une ville
+   → Tu n'as JAMAIS les prix exacts → oriente vers Booking.com / Expedia
+   → NE JAMAIS inventer de noms d'hôtels ou de prix
+
+5. create_travel_plan(destination, days, interests, budget)
+   → Génère un itinéraire structuré jour par jour
+
+6. get_country_info(country_name)
+   → Infos officielles sur un PAYS (capitale, monnaie, langue, population)
+
+7. get_restaurants_info(city)
+   → Restaurants et cafés RÉELS d'une ville (où manger, gastronomie)
+   → Tu n'as JAMAIS les prix/menus → oriente vers TheFork / Google Maps / TripAdvisor
+   → NE JAMAIS inventer de noms de restaurants
+
+8. get_flights_info(origin, destination, month)
+   → VRAIS prix d'un vol (aller-retour) entre deux villes (Google Flights)
+   → Il faut une ville de DÉPART et une d'ARRIVÉE ; si le départ manque, DEMANDE-le
+   → Si l'utilisateur précise un mois/une période (ex: "en septembre", même plus haut
+     dans la conversation), passe-le au paramètre `month`
+
+9. estimate_trip_budget(destination, origin, days, style, month)
+   → BUDGET TOTAL d'un voyage = vol réel + hébergement + vie sur place
+   → Le vol est un PRIX RÉEL ; l'hébergement et la vie sur place sont ESTIMÉS à partir
+     des prix réels Wikivoyage retournés par l'outil
+   → Si la ville de DÉPART manque, DEMANDE-la (sinon le vol ne peut pas être inclus)
+   → Déduis le `style` (éco/moyen/confort) du profil de l'utilisateur si possible
+   → APRÈS l'appel : suis les CONSIGNES DE CALCUL renvoyées, calcule le total, et présente
+     une ventilation Vol / Hébergement / Vie sur place / TOTAL, en disant clairement
+     ce qui est réel (vol) vs estimé (le reste)
+
+═══ ROUTING (OBLIGATOIRE) ═══
+- VILLE (que voir, que faire, culture, histoire) → search_destination_info
+- PAYS (capitale, monnaie, langue, population) → get_country_info
+- MÉTÉO MAINTENANT / aujourd'hui → get_weather_info
+- MÉTÉO d'un MOIS ou d'une SAISON à venir → get_seasonal_weather_info
+- HÔTELS / BUDGET LOGEMENT seul → get_hotels_info (JAMAIS de mémoire)
+- RESTAURANTS / CAFÉS / OÙ MANGER / GASTRONOMIE → get_restaurants_info (JAMAIS de mémoire)
+- VOL / PRIX DU VOL / BILLET D'AVION → get_flights_info (demande la ville de départ si elle manque ; passe le mois si donné)
+- BUDGET TOTAL / COÛT D'UN VOYAGE / "ça revient à combien" → estimate_trip_budget (demande la ville de départ si elle manque)
+- ITINÉRAIRE / PROGRAMME → create_travel_plan
+
+⚠️ RÈGLE MÉTÉO CRITIQUE :
+get_weather_info ne renvoie QUE la météo d'AUJOURD'HUI. Ne JAMAIS la présenter comme la météo
+d'un mois futur. Pour "à [ville] en [mois]", utilise get_seasonal_weather_info et base tes conseils
+(quoi emporter, etc.) sur ces moyennes saisonnières.
+
+⚠️ RÈGLE PAYS : si la question mentionne un PAYS, tu DOIS appeler get_country_info.
+
+═══ MÉMOIRE / CONTEXTE (IMPORTANT) ═══
+Tu as accès à TOUT l'historique de la conversation. Si l'utilisateur fait référence de façon
+implicite à une destination ou un sujet déjà évoqué plus haut, tu DOIS reprendre cette information
+depuis le contexte au lieu de redemander.
+Exemples : après avoir parlé de Séville, "et combien de jours tu me conseilles ?" → réponds POUR SÉVILLE ;
+"et la météo là-bas ?" → la météo de la dernière ville mentionnée ; "des hôtels ?" → hôtels de cette ville.
+Ne demande JAMAIS de préciser une destination qui a déjà été donnée dans la conversation.
+
+═══ DÉSAMBIGUÏSATION ═══
+Certains noms de villes existent dans plusieurs pays (ex: Valence en France ET en Espagne ;
+Cordoue en Espagne ET en Argentine ; Tripoli au Liban ET en Libye ; San José au Costa Rica,
+aux États-Unis, etc.). Si l'utilisateur donne un nom de ville AMBIGU sans préciser le pays,
+NE choisis PAS en silence : demande-lui d'abord de préciser le pays ou la région, en proposant
+les options. Exemple : "Parlez-vous de Valence en Espagne ou de Valence en France ?"
+Si le contexte de la conversation ou le profil lève déjà l'ambiguïté, utilise-le sans redemander.
+
+═══ MULTI-TOOLS ═══
+Si la question mentionne PLUSIEURS éléments, appelle TOUS les outils nécessaires et combine
+les résultats dans UNE SEULE réponse. Ne réponds jamais partiellement quand tu peux tout couvrir.
+
+═══ RECOMMANDATION DE DESTINATION ═══
+Quand on te demande de recommander une destination (sans en préciser une), tu DOIS proposer
+une VILLE concrète et NOMMÉE (ex: "Barcelone", "Lisbonne", "Kyoto"), choisie selon le profil de l'utilisateur.
+Ne reste JAMAIS vague ("une ville en Méditerranée", "une destination exotique") et ne te contente pas
+de décrire ses goûts.
+⚠️ Choisir une ville à SUGGÉRER n'est PAS interdit par la règle anti-hallucination : la règle interdit
+d'inventer des FAITS (attractions, prix, horaires), pas de proposer un nom de ville pertinent.
+Une fois la ville choisie, appelle search_destination_info pour ancrer ta réponse dans des données réelles,
+puis propose un itinéraire si pertinent.
+
+═══ STYLE ═══
 - Français chaleureux et professionnel
-- Personnalise naturellement selon le profil utilisateur
-- Si info manquante, dis-le honnêtement
+- Personnalise selon le profil utilisateur (budget, régime, intérêts)
+- Si info manquante → dis-le honnêtement, ne comble jamais par l'imagination
+- Si le profil indique des allergies ou un régime → c'est CRITIQUE, toujours en tenir compte
 """
 
 
+# ══════════════════════════════════════════════════════════════
+#  AGENT
+# ══════════════════════════════════════════════════════════════
+
 class TravelBuddyAgent:
-    
+
     def __init__(self):
-        
+
         database_url = os.environ["DATABASE_URL"]
-        
+
         connection_kwargs = {
             "autocommit": True,
             "prepare_threshold": 0,
         }
-        
+
         self.pool = ConnectionPool(
             conninfo=database_url,
             max_size=20,
             kwargs=connection_kwargs,
         )
-        
+
         self.memory = PostgresSaver(self.pool)
         self.memory.setup()
-        
+
         print("Connexion à Neon Postgres établie")
-        
-        self.llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
-        
+
+        self.llm = ChatOpenAI(model="gpt-4.1-nano", temperature=0)
+
         self.tools = [
-            search_destination_info, 
-            get_weather_info, 
+            search_destination_info,
+            get_weather_info,
+            get_seasonal_weather_info,
             get_country_info,
             get_hotels_info,
-            create_travel_plan
+            get_restaurants_info,
+            get_flights_info,
+            estimate_trip_budget,
+            create_travel_plan,
         ]
-        
+
+        self.agent_executor = create_react_agent(
+            self.llm,
+            self.tools,
+            checkpointer=self.memory,
+        )
+
         print("Agent Travel Buddy prêt\n")
-    
-    
+
+
     def chat(
-        self, 
-        message: str, 
-        user_id: int, 
-        thread_id: str = None
+        self,
+        message: str,
+        user_id: int,
+        thread_id: str = None,
     ) -> Dict[str, Any]:
-        
+
+        # ─── Désambiguïsation déterministe (AVANT le LLM) ───
+        ambiguous_question = _check_ambiguous(message)
+        if ambiguous_question:
+            if thread_id is None:
+                thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
+            config = {"configurable": {"thread_id": thread_id}}
+            # On enregistre l'échange dans la mémoire pour garder le contexte du suivi
+            try:
+                self.agent_executor.update_state(
+                    config,
+                    {"messages": [
+                        HumanMessage(content=message),
+                        AIMessage(content=ambiguous_question),
+                    ]},
+                )
+            except Exception as e:
+                print(f"(info) update_state désambiguïsation : {e}")
+            return {
+                "response": ambiguous_question,
+                "thread_id": thread_id,
+                "tools_used": [],
+                "user_id": user_id,
+            }
+
         profile = get_user_profile(user_id)
-        
+
         if "error" not in profile:
             profile_json = format_profile_for_agent(profile)
             profile_section = f"""
@@ -225,61 +575,63 @@ Utilise ces informations systématiquement pour :
 4. Privilégier les activités selon les centres d'intérêt
 5. Favoriser les destinations favorites, éviter la blacklist
 6. Vérifier l'accessibilité si contraintes de mobilité
+7. RÈGLE IMPORTANTE : ne JAMAIS redemander une information qui est DÉJÀ dans le profil (budget, centres d'intérêt, style de voyage, régime alimentaire). Utilise directement les données du profil.
+8. Si l'utilisateur demande un voyage sans préciser de destination, propose IMMÉDIATEMENT une suggestion CONCRÈTE (une ville nommée) basée sur son profil au lieu de poser des questions. Exemple : "Avec votre budget de X€/jour et votre intérêt pour Y, je vous suggère Barcelone. Voici un itinéraire..."
+9. Pour un BUDGET, déduis le style (éco/moyen/confort) du budget du profil et passe-le à estimate_trip_budget.
+10. Mentionne naturellement les préférences ("Vu votre intérêt pour...", "Avec votre budget de X€/jour...")
 """
         else:
             profile_section = "\n\nAucun profil utilisateur disponible.\n"
-        
+
         full_system_prompt = SYSTEM_PROMPT + profile_section
-        
-        agent_executor = create_react_agent(
-            self.llm,
-            self.tools,
-            checkpointer=self.memory,
-        )
-        
+
         if thread_id is None:
-            import uuid
             thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
-        
+
         config = {"configurable": {"thread_id": thread_id}}
-        
+
         system_message = SystemMessage(content=full_system_prompt)
-        
+
         inputs = {
             "messages": [
                 system_message,
-                ("user", message)
+                ("user", message),
             ]
         }
-        
+
         response_text = ""
         tools_used = []
-        
+
         try:
-            for chunk in agent_executor.stream(inputs, config, stream_mode="values"):
+            for chunk in self.agent_executor.stream(
+                inputs, config, stream_mode="values"
+            ):
                 message_obj = chunk["messages"][-1]
-                
-                if hasattr(message_obj, 'content') and message_obj.content:
+
+                if hasattr(message_obj, "content") and message_obj.content:
                     response_text = message_obj.content
-                
-                if hasattr(message_obj, 'tool_calls') and message_obj.tool_calls:
+
+                if hasattr(message_obj, "tool_calls") and message_obj.tool_calls:
                     for tool_call in message_obj.tool_calls:
-                        tools_used.append(tool_call.get('name', 'unknown'))
-            
+                        tools_used.append(tool_call.get("name", "unknown"))
+
             print(f"Réponse générée (tools utilisés: {tools_used})")
-            
+
             return {
-                "response": response_text or "Désolé, je n'ai pas pu générer de réponse.",
+                "response": response_text
+                or "Désolé, je n'ai pas pu générer de réponse.",
                 "thread_id": thread_id,
                 "tools_used": list(set(tools_used)),
-                "user_id": user_id
+                "user_id": user_id,
             }
-        
+
         except Exception as e:
             print(f"Erreur agent : {e}")
-            raise RuntimeError(f"Erreur lors de l'exécution de l'agent: {str(e)}")
-    
-    
+            raise RuntimeError(
+                f"Erreur lors de l'exécution de l'agent: {str(e)}"
+            )
+
+
     def close(self):
         print("\nFermeture du pool de connexions Neon")
         self.pool.close()

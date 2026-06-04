@@ -260,6 +260,37 @@ CREATE TABLE IF NOT EXISTS rag_chunks (
 
 
 -- ============================================
+-- HISTORIQUE DES CONVERSATIONS (chat)
+-- ============================================
+
+-- Une ligne par conversation (= un thread de chat)
+CREATE TABLE IF NOT EXISTS conversations (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    thread_id VARCHAR(255) UNIQUE NOT NULL,
+    titre VARCHAR(255),
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+
+    CONSTRAINT fk_conversations_user
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+-- Les messages (utilisateur + IA) de chaque conversation
+CREATE TABLE IF NOT EXISTS conversation_messages (
+    id SERIAL PRIMARY KEY,
+    thread_id VARCHAR(255) NOT NULL,
+    role VARCHAR(20) NOT NULL,            -- 'user' ou 'ai'
+    content TEXT NOT NULL,
+    tools_used JSONB,                     -- outils appelés par l'agent
+    created_at TIMESTAMP DEFAULT NOW(),
+
+    CONSTRAINT fk_conversation_messages_thread
+        FOREIGN KEY (thread_id) REFERENCES conversations(thread_id) ON DELETE CASCADE
+);
+
+
+-- ============================================
 -- INDEX OPTIMISÉS
 -- ============================================
 
@@ -289,6 +320,10 @@ CREATE INDEX idx_rag_chunks_document ON rag_chunks(document_id);
 -- Favorites
 CREATE INDEX idx_favorites_user ON user_favorite_destinations(user_id);
 CREATE INDEX idx_blacklist_user ON user_blacklist_destinations(user_id);
+
+-- Historique des conversations
+CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_conversation_messages_thread ON conversation_messages(thread_id, created_at);
 
 
 -- ============================================
@@ -495,3 +530,12 @@ INSERT INTO countries_info (code_pays, nom_pays, capitale, langues, devise_code)
 ('ESP', 'Espagne', 'Madrid', ARRAY['espagnol'], 'EUR'),
 ('JPN', 'Japon', 'Tokyo', ARRAY['japonais'], 'JPY')
 ON CONFLICT (code_pays) DO NOTHING;
+
+
+-- ============================================
+-- SYNCHRONISATION DES SÉQUENCES
+-- ============================================
+-- Les comptes de test sont insérés avec des id explicites (1, 2),
+-- ce qui n'avance PAS la séquence SERIAL. On la resynchronise pour que
+-- les futures inscriptions (sans id) ne tombent pas sur un id déjà pris.
+SELECT setval('users_id_seq', (SELECT MAX(id) FROM users));

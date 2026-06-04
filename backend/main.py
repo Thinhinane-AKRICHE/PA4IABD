@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 import logging
 
-from api.routes import chat, auth
+from api.routes import chat, auth, profile   # ← AJOUT : "profile"
 from api.dependencies import init_db_pool, close_db_pool, get_db_connection, get_pool_stats
 
 # Configuration du logging
@@ -58,6 +58,7 @@ app.add_middleware(
 # Routes AVEC le préfixe /api
 app.include_router(auth.router, prefix="/api")  
 app.include_router(chat.router, prefix="/api")  
+app.include_router(profile.router, prefix="/api")   # ← AJOUT : branche les routes profil
 
 
 @app.get("/")

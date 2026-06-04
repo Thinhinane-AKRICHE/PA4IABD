@@ -1,9 +1,10 @@
 'use client';
 
 import { useState, useRef, useEffect } from 'react';
-import { useRouter } from 'next/navigation';  
+import { useRouter } from 'next/navigation';
 import { TravelBuddyAPI } from '../lib/api';
 import type { ChatResponse } from '../lib/types';
+import ReactMarkdown from 'react-markdown';
 
 interface Message {
   id: number;
@@ -13,8 +14,23 @@ interface Message {
   toolsUsed?: string[];
 }
 
+interface Conversation {
+  thread_id: string;
+  titre: string;
+  updated_at: string;
+}
+
+// Mapping des noms de tools vers des messages de chargement
+const TOOL_LOADING_MESSAGES: Record<string, string> = {
+  search_destination_info: "Recherche d'informations touristiques...",
+  get_weather_info: "Consultation de la météo en temps réel...",
+  get_hotels_info: "Recherche d'hôtels disponibles...",
+  create_travel_plan: "Création de votre itinéraire personnalisé...",
+  get_country_info: "Récupération des informations du pays...",
+};
+
 export default function ChatInterface() {
-  const router = useRouter();  
+  const router = useRouter();
   const [messages, setMessages] = useState<Message[]>([
     {
       id: 1,
@@ -25,51 +41,69 @@ export default function ChatInterface() {
   ]);
   const [inputValue, setInputValue] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [loadingMessage, setLoadingMessage] = useState("Réflexion en cours...");
   const [threadId, setThreadId] = useState<string | null>(null);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
   const [apiStatus, setApiStatus] = useState<'checking' | 'online' | 'offline'>('checking');
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [user, setUser] = useState<any>(null);
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
+  const [showUserMenu, setShowUserMenu] = useState(false);
+  const [copiedMessageId, setCopiedMessageId] = useState<number | null>(null);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const hasCheckedAuth = useRef(false);
 
-  // ✅ Vérifier l'auth UNE SEULE FOIS
+  // Auto-collapse sidebar sur petit écran
+  useEffect(() => {
+    const handleResize = () => {
+      if (window.innerWidth < 768) {
+        setIsSidebarOpen(false);
+      }
+    };
+    handleResize();
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  const loadConversations = async () => {
+    try {
+      const data = await TravelBuddyAPI.getConversations();
+      setConversations(data.conversations || []);
+    } catch (error) {
+      console.error('Erreur chargement des conversations:', error);
+    }
+  };
+
   useEffect(() => {
     if (hasCheckedAuth.current) return;
     hasCheckedAuth.current = true;
 
     const token = TravelBuddyAPI.getToken();
+    const savedUser = TravelBuddyAPI.getUser();
 
     if (!token) {
-      console.log('❌ Non authentifié, redirection vers /login');
-      window.location.replace('/login');
-      return;
+      console.log('Aucun token trouvé');
     }
 
-    console.log('✅ Authentifié');
-
-    // ✅ Charger l'utilisateur depuis localStorage
-    const storedUser = localStorage.getItem('user');
-    if (storedUser) {
-      try {
-        const userData = JSON.parse(storedUser);
-        setUser(userData);
-        console.log('👤 Utilisateur chargé:', userData);
-      } catch (e) {
-        console.error('❌ Erreur parsing user:', e);
-      }
-    } else {
-      console.warn('⚠️ Aucun utilisateur dans localStorage');
+    if (savedUser) {
+      setUser(savedUser);
     }
 
     setIsCheckingAuth(false);
     checkApiStatus();
+    loadConversations();
   }, []);
 
   const checkApiStatus = async () => {
     const status = await TravelBuddyAPI.healthCheck();
     setApiStatus(status.status);
+    if (status.status === 'offline') {
+      setConnectionError("Le serveur est actuellement indisponible. Vérifiez que le backend est démarré.");
+    } else {
+      setConnectionError(null);
+    }
   };
 
   const scrollToBottom = () => {
@@ -80,9 +114,100 @@ export default function ChatInterface() {
     scrollToBottom();
   }, [messages]);
 
+  // Animation des messages de chargement
+  useEffect(() => {
+    if (!isLoading) return;
+    const loadingMessages = [
+      "Réflexion en cours...",
+      "Analyse de votre question...",
+      "Recherche des meilleures informations...",
+      "Préparation de la réponse...",
+    ];
+    let index = 0;
+    const interval = setInterval(() => {
+      index = (index + 1) % loadingMessages.length;
+      setLoadingMessage(loadingMessages[index]);
+    }, 2500);
+    return () => clearInterval(interval);
+  }, [isLoading]);
+
+  const handleCopyMessage = async (messageId: number, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedMessageId(messageId);
+      setTimeout(() => setCopiedMessageId(null), 2000);
+    } catch (err) {
+      console.error('Erreur copie:', err);
+    }
+  };
+
+  // Charge une ancienne conversation et affiche ses messages
+  const handleSelectConversation = async (tid: string) => {
+    if (window.innerWidth < 768) {
+      setIsSidebarOpen(false);
+    }
+    setIsLoading(true);
+    try {
+      const data = await TravelBuddyAPI.getConversationHistory(tid);
+      const loaded: Message[] = (data.messages || []).map((m: any, i: number) => ({
+        id: Date.now() + i,
+        text: m.content,
+        sender: m.role === 'user' ? 'user' : 'ai',
+        timestamp: m.timestamp ? new Date(m.timestamp) : new Date(),
+        toolsUsed: m.tools_used,
+      }));
+      setMessages(loaded.length ? loaded : [{
+        id: Date.now(),
+        text: "Cette conversation est vide.",
+        sender: 'ai',
+        timestamp: new Date()
+      }]);
+      setThreadId(tid);
+    } catch (error) {
+      console.error('Erreur chargement conversation:', error);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // Formate la date/heure d'une conversation (ex. 02/06 14:30)
+  const formatConvDate = (iso: string) => {
+    const d = new Date(iso);
+    return d.toLocaleString('fr-FR', {
+      day: '2-digit', month: '2-digit',
+      hour: '2-digit', minute: '2-digit',
+    });
+  };
+
+  // Supprime une conversation (avec confirmation)
+  const handleDeleteConversation = async (tid: string, e: any) => {
+    e.stopPropagation(); // évite d'ouvrir la conversation au clic sur la corbeille
+    if (!window.confirm('Supprimer cette conversation ? Cette action est définitive.')) return;
+    try {
+      await TravelBuddyAPI.deleteConversation(tid);
+      setConversations((prev) => prev.filter((c) => c.thread_id !== tid));
+      if (threadId === tid) {
+        setThreadId(null);
+        setMessages([{
+          id: Date.now(),
+          text: "Conversation supprimée. Démarrez-en une nouvelle !",
+          sender: 'ai',
+          timestamp: new Date(),
+        }]);
+      }
+    } catch (error) {
+      console.error('Erreur suppression conversation:', error);
+    }
+  };
+
   const handleSendMessage = async () => {
     const message = inputValue.trim();
     if (!message || isLoading) return;
+
+    // Fermer la sidebar sur mobile après envoi
+    if (window.innerWidth < 768) {
+      setIsSidebarOpen(false);
+    }
 
     const userMessage: Message = {
       id: Date.now(),
@@ -94,6 +219,21 @@ export default function ChatInterface() {
     setMessages(prev => [...prev, userMessage]);
     setInputValue('');
     setIsLoading(true);
+    setConnectionError(null);
+
+    // Deviner le tool qui sera appelé pour le message de chargement
+    const lowerMsg = message.toLowerCase();
+    if (lowerMsg.includes('hôtel') || lowerMsg.includes('hotel') || lowerMsg.includes('hébergement') || lowerMsg.includes('dormir')) {
+      setLoadingMessage(TOOL_LOADING_MESSAGES.get_hotels_info);
+    } else if (lowerMsg.includes('météo') || lowerMsg.includes('meteo') || lowerMsg.includes('temps') || lowerMsg.includes('climat')) {
+      setLoadingMessage(TOOL_LOADING_MESSAGES.get_weather_info);
+    } else if (lowerMsg.includes('itinéraire') || lowerMsg.includes('programme') || lowerMsg.includes('organise') || lowerMsg.includes('jours')) {
+      setLoadingMessage(TOOL_LOADING_MESSAGES.create_travel_plan);
+    } else if (lowerMsg.includes('pays') || lowerMsg.includes('capital') || lowerMsg.includes('monnaie') || lowerMsg.includes('information')) {
+      setLoadingMessage(TOOL_LOADING_MESSAGES.get_country_info);
+    } else {
+      setLoadingMessage("Réflexion en cours...");
+    }
 
     const typingId = Date.now() + 1;
     setMessages(prev => [...prev, {
@@ -105,7 +245,7 @@ export default function ChatInterface() {
 
     try {
       const response: ChatResponse = await TravelBuddyAPI.chat(message, threadId);
-      
+
       if (response.thread_id) {
         setThreadId(response.thread_id);
       }
@@ -121,27 +261,37 @@ export default function ChatInterface() {
         }];
       });
 
-    } catch (error) {
+      // Rafraîchir la liste des conversations (nouvelle conv. / nouvel ordre)
+      loadConversations();
+
+    } catch (error: any) {
       console.error('Erreur:', error);
-      
+
+      let errorMessage = "Désolé, une erreur est survenue. Veuillez réessayer.";
+
+      if (error.message?.includes('Failed to fetch') || error.message?.includes('NetworkError')) {
+        errorMessage = "Impossible de contacter le serveur. Vérifiez votre connexion internet et que le backend est démarré.";
+        setConnectionError("Connexion au serveur perdue");
+        setApiStatus('offline');
+      } else if (error.message?.includes('401')) {
+        errorMessage = "Votre session a expiré. Veuillez vous reconnecter.";
+      } else if (error.message?.includes('500')) {
+        errorMessage = "Le serveur a rencontré une erreur interne. L'équipe technique a été notifiée.";
+      } else if (error.message) {
+        errorMessage = `Erreur : ${error.message}`;
+      }
+
       setMessages(prev => {
         const filtered = prev.filter(m => m.id !== typingId);
         return [...filtered, {
           id: Date.now() + 2,
-          text: 'Désolé, je ne peux pas me connecter au serveur pour le moment. Veuillez réessayer.',
+          text: errorMessage,
           sender: 'ai',
           timestamp: new Date()
         }];
       });
     } finally {
       setIsLoading(false);
-    }
-  };
-
-  const handleKeyPress = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey && !isLoading) {
-      e.preventDefault();
-      handleSendMessage();
     }
   };
 
@@ -172,28 +322,19 @@ export default function ChatInterface() {
     }
   };
 
-  // ✅ Fonction pour formater le nom d'affichage
   const getDisplayName = () => {
     if (!user) return 'Chargement...';
-    
-    // Si on a prenom et nom
-    if (user.prenom && user.nom) {
-      return `${user.prenom} ${user.nom}`;
-    }
-    
-    // Sinon juste le nom
+    if (user.prenom && user.nom) return `${user.prenom} ${user.nom}`;
     if (user.nom) return user.nom;
     if (user.name) return user.name;
-    
-    // Si on a un email, afficher la première partie
-    if (user.email) {
-      return user.email.split('@')[0];
-    }
-    
+    if (user.email) return user.email.split('@')[0];
     return 'Utilisateur';
   };
 
-  // Afficher le loader pendant la vérification
+  const formatTime = (date: Date) => {
+    return new Date(date).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+  };
+
   if (isCheckingAuth) {
     return (
       <div className="min-h-screen bg-[#F5F5F0] flex items-center justify-center">
@@ -205,51 +346,27 @@ export default function ChatInterface() {
     );
   }
 
-  const menuItems = [
-    { 
-      icon: (
-        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
-        </svg>
-      ), 
-      label: 'Conversations', 
-      active: true 
-    },
-    { 
-      icon: (
-        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3.055 11H5a2 2 0 012 2v1a2 2 0 002 2 2 2 0 012 2v2.945M8 3.935V5.5A2.5 2.5 0 0010.5 8h.5a2 2 0 012 2 2 2 0 104 0 2 2 0 012-2h1.064M15 20.488V18a2 2 0 012-2h3.064M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-        </svg>
-      ), 
-      label: 'Destinations' 
-    },
-    { 
-      icon: (
-        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-        </svg>
-      ), 
-      label: 'Mes voyages' 
-    },
-    { 
-      icon: (
-        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
-        </svg>
-      ), 
-      label: 'Favoris' 
-    },
-  ];
-
   return (
     <div className="flex h-screen bg-[#F5F5F0]">
+      {/* Overlay mobile pour fermer la sidebar */}
+      {isSidebarOpen && (
+        <div
+          className="fixed inset-0 bg-black/30 z-40 md:hidden"
+          onClick={() => setIsSidebarOpen(false)}
+        />
+      )}
+
       {/* Sidebar */}
-      <aside className={`${isSidebarOpen ? 'w-64' : 'w-16'} bg-white border-r border-[#E5E5DC] transition-all duration-300 flex flex-col`}>
+      <aside className={`
+        ${isSidebarOpen ? 'w-64 translate-x-0' : 'w-0 -translate-x-full md:w-16 md:translate-x-0'}
+        fixed md:relative z-50 h-full
+        bg-white border-r border-[#E5E5DC] transition-all duration-300 flex flex-col overflow-hidden
+      `}>
         {/* Logo */}
-        <div className="p-4 border-b border-[#E5E5DC] flex items-center justify-between">
+        <div className="p-4 border-b border-[#E5E5DC] flex items-center justify-between min-w-[64px]">
           {isSidebarOpen ? (
             <div className="flex items-center gap-3">
-              <div className="w-8 h-8 bg-gradient-to-br from-[#D4C5B0] to-[#C4B5A0] rounded-lg flex items-center justify-center">
+              <div className="w-8 h-8 bg-gradient-to-br from-[#D4C5B0] to-[#C4B5A0] rounded-lg flex items-center justify-center flex-shrink-0">
                 <svg className="w-4 h-4 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
                 </svg>
@@ -260,7 +377,7 @@ export default function ChatInterface() {
               </div>
             </div>
           ) : (
-            <div className="w-8 h-8 bg-gradient-to-br from-[#D4C5B0] to-[#C4B5A0] rounded-lg flex items-center justify-center mx-auto">
+            <div className="w-8 h-8 bg-gradient-to-br from-[#D4C5B0] to-[#C4B5A0] rounded-lg flex items-center justify-center mx-auto flex-shrink-0">
               <svg className="w-4 h-4 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
               </svg>
@@ -272,69 +389,103 @@ export default function ChatInterface() {
         <div className="p-3">
           <button
             onClick={handleNewConversation}
-            className="w-full bg-white hover:bg-[#F5F5F0] border border-[#E5E5DC] rounded-lg p-2.5 flex items-center justify-center gap-2 transition-all duration-200 group"
+            className="w-full bg-white hover:bg-[#F5F5F0] border border-[#E5E5DC] rounded-lg p-2.5 flex items-center justify-center gap-2 transition-all duration-200"
             title="Nouveau chat"
           >
-            <svg className="w-4 h-4 text-[#666]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg className="w-4 h-4 text-[#666] flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
             </svg>
             {isSidebarOpen && <span className="text-[#2D2D2D] text-sm font-medium">Nouveau chat</span>}
           </button>
         </div>
 
-        {/* Menu Items */}
-        <nav className="flex-1 px-2 py-2 space-y-1 overflow-y-auto">
-          {menuItems.map((item, index) => (
-            <button
-              key={index}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg transition-all duration-200 ${
-                item.active 
-                  ? 'bg-[#F5F5F0] text-[#2D2D2D]' 
-                  : 'text-[#666] hover:bg-[#F5F5F0] hover:text-[#2D2D2D]'
-              }`}
-              title={!isSidebarOpen ? item.label : undefined}
-            >
-              <span className={isSidebarOpen ? '' : 'mx-auto'}>{item.icon}</span>
-              {isSidebarOpen && <span className="text-sm font-medium">{item.label}</span>}
-            </button>
-          ))}
+        {/* Liste des conversations */}
+        <nav className="flex-1 px-2 py-2 overflow-y-auto">
+          {isSidebarOpen && (
+            <p className="px-3 py-1 text-xs font-medium text-[#999] uppercase tracking-wide">Conversations</p>
+          )}
+          {isSidebarOpen && conversations.length === 0 && (
+            <p className="px-3 py-2 text-xs text-[#999]">Aucune conversation pour l'instant.</p>
+          )}
+          <div className="space-y-1 mt-1">
+            {conversations.map((c) => (
+              <div
+                key={c.thread_id}
+                onClick={() => handleSelectConversation(c.thread_id)}
+                title={c.titre}
+                className={`group flex items-center gap-3 px-3 py-2 rounded-lg transition-all duration-200 cursor-pointer ${
+                  threadId === c.thread_id ? 'bg-[#F5F5F0]' : 'hover:bg-[#F5F5F0]'
+                }`}
+              >
+                <svg className="w-5 h-5 flex-shrink-0 text-[#666]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
+                </svg>
+                {isSidebarOpen && (
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm font-medium text-[#2D2D2D] truncate">{c.titre}</p>
+                    {c.updated_at && (
+                      <p className="text-xs text-[#999]">{formatConvDate(c.updated_at)}</p>
+                    )}
+                  </div>
+                )}
+                {isSidebarOpen && (
+                  <button
+                    onClick={(e) => handleDeleteConversation(c.thread_id, e)}
+                    title="Supprimer la conversation"
+                    className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-red-50 text-[#999] hover:text-red-600 transition-all flex-shrink-0"
+                  >
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                    </svg>
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
         </nav>
 
         {/* User Profile */}
         <div className="border-t border-[#E5E5DC]">
-          <div className="relative group">
-            <button className="w-full p-3 flex items-center gap-3 hover:bg-[#F5F5F0] transition-colors">
+          <div className="relative">
+            <button
+              onClick={() => setShowUserMenu(!showUserMenu)}
+              className="w-full p-3 flex items-center gap-3 hover:bg-[#F5F5F0] transition-colors"
+            >
               <div className="w-8 h-8 rounded-full bg-gradient-to-br from-[#C4B5A0] to-[#B4A590] flex items-center justify-center flex-shrink-0">
                 <svg className="w-4 h-4 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
                 </svg>
               </div>
-              {/* ✅ CORRECTION : Affichage du vrai nom */}
               {isSidebarOpen && (
-                <div className="flex-1 text-left">
-                  <p className="text-sm font-medium text-[#2D2D2D]">
-                    {getDisplayName()}
-                  </p>
+                <div className="flex-1 text-left min-w-0">
+                  <p className="text-sm font-medium text-[#2D2D2D] truncate">{getDisplayName()}</p>
                   <div className="flex items-center gap-1.5 mt-0.5">
-                    <div className={`w-1.5 h-1.5 rounded-full ${apiStatus === 'online' ? 'bg-green-500' : 'bg-red-400'}`}></div>
-                    <span className="text-xs text-[#999]">
-                      {apiStatus === 'online' ? 'En ligne' : 'Hors ligne'}
-                    </span>
+                    <div className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${apiStatus === 'online' ? 'bg-green-500' : 'bg-red-400'}`}></div>
+                    <span className="text-xs text-[#999]">{apiStatus === 'online' ? 'En ligne' : 'Hors ligne'}</span>
                   </div>
                 </div>
               )}
               {isSidebarOpen && (
-                <svg className="w-4 h-4 text-[#999]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 5v.01M12 12v.01M12 19v.01M12 6a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2z" />
+                <svg className={`w-4 h-4 text-[#999] transition-transform flex-shrink-0 ${showUserMenu ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 15l7-7 7 7" />
                 </svg>
               )}
             </button>
-            
-            {isSidebarOpen && (
-              <div className="hidden group-hover:block absolute bottom-full left-0 w-full mb-2 bg-white border border-[#E5E5DC] rounded-lg shadow-lg overflow-hidden">
-                <button 
+
+            {showUserMenu && isSidebarOpen && (
+              <div className="absolute bottom-full left-0 w-full mb-2 bg-white border border-[#E5E5DC] rounded-lg shadow-lg overflow-hidden z-50">
+                <button
+                  onClick={() => router.push('/profile')}
+                  className="w-full px-4 py-2.5 text-left text-sm text-[#2D2D2D] hover:bg-[#F5F5F0] transition-colors flex items-center gap-2"
+                >
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+                  </svg>
+                  Mon profil
+                </button>
+                <button
                   onClick={handleLogout}
-                  className="w-full px-4 py-2.5 text-left text-sm text-red-600 hover:bg-red-50 transition-colors flex items-center gap-2"
+                  className="w-full px-4 py-2.5 text-left text-sm text-red-600 hover:bg-red-50 transition-colors flex items-center gap-2 border-t border-[#E5E5DC]"
                 >
                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
@@ -346,10 +497,10 @@ export default function ChatInterface() {
           </div>
         </div>
 
-        {/* Toggle Sidebar */}
+        {/* Toggle Sidebar — visible uniquement en desktop */}
         <button
           onClick={() => setIsSidebarOpen(!isSidebarOpen)}
-          className="p-3 border-t border-[#E5E5DC] hover:bg-[#F5F5F0] transition-colors flex items-center justify-center"
+          className="hidden md:flex p-3 border-t border-[#E5E5DC] hover:bg-[#F5F5F0] transition-colors items-center justify-center"
           title={isSidebarOpen ? 'Réduire' : 'Agrandir'}
         >
           <svg className={`w-4 h-4 text-[#666] transition-transform ${isSidebarOpen ? '' : 'rotate-180'}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -359,7 +510,38 @@ export default function ChatInterface() {
       </aside>
 
       {/* Main Chat Area */}
-      <main className="flex-1 flex flex-col">
+      <main className="flex-1 flex flex-col min-w-0" onClick={() => setShowUserMenu(false)}>
+        {/* Header mobile */}
+        <div className="md:hidden flex items-center gap-3 p-3 border-b border-[#E5E5DC] bg-white">
+          <button
+            onClick={() => setIsSidebarOpen(true)}
+            className="p-2 hover:bg-[#F5F5F0] rounded-lg"
+          >
+            <svg className="w-5 h-5 text-[#666]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 12h16M4 18h16" />
+            </svg>
+          </button>
+          <h1 className="font-semibold text-[#2D2D2D] text-sm">TravelBuddy</h1>
+        </div>
+
+        {/* Bannière d'erreur de connexion */}
+        {connectionError && (
+          <div className="bg-red-50 border-b border-red-200 px-4 py-2 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <svg className="w-4 h-4 text-red-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.964-.833-2.732 0L4.082 16.5c-.77.833.192 2.5 1.732 2.5z" />
+              </svg>
+              <span className="text-sm text-red-700">{connectionError}</span>
+            </div>
+            <button
+              onClick={checkApiStatus}
+              className="text-sm text-red-600 hover:text-red-800 font-medium"
+            >
+              Réessayer
+            </button>
+          </div>
+        )}
+
         {/* Messages Container */}
         <div className="flex-1 overflow-y-auto">
           <div className="max-w-3xl mx-auto px-4 py-8 space-y-6">
@@ -369,23 +551,25 @@ export default function ChatInterface() {
                 className={`flex ${message.sender === 'user' ? 'justify-end' : 'justify-start'}`}
               >
                 {message.sender === 'typing' ? (
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-start gap-3">
                     <div className="w-8 h-8 rounded-full bg-gradient-to-br from-[#D4C5B0] to-[#C4B5A0] flex items-center justify-center flex-shrink-0">
                       <svg className="w-4 h-4 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
                       </svg>
                     </div>
-                    <div className="flex items-center gap-2 px-4 py-3 bg-white rounded-2xl border border-[#E5E5DC]">
-                      <div className="flex gap-1">
-                        <span className="w-2 h-2 bg-[#999] rounded-full animate-bounce"></span>
-                        <span className="w-2 h-2 bg-[#999] rounded-full animate-bounce" style={{ animationDelay: '0.2s' }}></span>
-                        <span className="w-2 h-2 bg-[#999] rounded-full animate-bounce" style={{ animationDelay: '0.4s' }}></span>
+                    <div className="px-4 py-3 bg-white rounded-2xl border border-[#E5E5DC]">
+                      <div className="flex items-center gap-3">
+                        <div className="flex gap-1">
+                          <span className="w-2 h-2 bg-[#C4B5A0] rounded-full animate-bounce"></span>
+                          <span className="w-2 h-2 bg-[#C4B5A0] rounded-full animate-bounce" style={{ animationDelay: '0.2s' }}></span>
+                          <span className="w-2 h-2 bg-[#C4B5A0] rounded-full animate-bounce" style={{ animationDelay: '0.4s' }}></span>
+                        </div>
+                        <span className="text-xs text-[#999] animate-pulse">{loadingMessage}</span>
                       </div>
                     </div>
                   </div>
                 ) : (
                   <div className={`max-w-[85%] ${message.sender === 'user' ? '' : 'flex gap-3'}`}>
-                    {/* AI Avatar */}
                     {message.sender === 'ai' && (
                       <div className="w-8 h-8 rounded-full bg-gradient-to-br from-[#D4C5B0] to-[#C4B5A0] flex items-center justify-center flex-shrink-0 mt-1">
                         <svg className="w-4 h-4 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -400,37 +584,70 @@ export default function ChatInterface() {
                           ? 'bg-[#2D2D2D] text-white'
                           : 'bg-white border border-[#E5E5DC] text-[#2D2D2D]'
                       }`}>
-                        <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
-                          {message.text}
-                        </p>
+                        {message.sender === 'ai' ? (
+                          <div className="text-sm leading-relaxed break-words prose prose-sm max-w-none prose-p:my-1 prose-li:my-0.5 prose-ul:my-1 prose-ol:my-1 prose-headings:my-2 prose-strong:text-[#2D2D2D] prose-h2:text-base prose-h3:text-sm">
+                            <ReactMarkdown>{message.text}</ReactMarkdown>
+                          </div>
+                        ) : (
+                          <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
+                            {message.text}
+                          </p>
+                        )}
 
-                        {/* ✅ Affichage des outils utilisés */}
-                        {message.toolsUsed && message.toolsUsed.length > 0 && (
-                          <div className="mt-3 pt-3 border-t border-[#E5E5DC] flex flex-wrap gap-2">
-                            {message.toolsUsed.map((toolName, i) => (
-                              <span key={i} className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#F5F5F0] rounded-full text-xs text-[#666]">
-                                <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
-                                </svg>
-                                {toolName}
-                              </span>
-                            ))}
+                        {/* Tools + Copy button */}
+                        {message.sender === 'ai' && (
+                          <div className="mt-3 pt-3 border-t border-[#E5E5DC] flex items-center justify-between flex-wrap gap-2">
+                            <div className="flex flex-wrap gap-2">
+                              {message.toolsUsed && message.toolsUsed.length > 0 && message.toolsUsed.map((toolName, i) => (
+                                <span key={i} className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#F5F5F0] rounded-full text-xs text-[#666]">
+                                  <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
+                                  </svg>
+                                  {toolName}
+                                </span>
+                              ))}
+                            </div>
+                            <button
+                              onClick={() => handleCopyMessage(message.id, message.text)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs text-[#999] hover:text-[#2D2D2D] hover:bg-[#F5F5F0] rounded transition-colors"
+                              title="Copier la réponse"
+                            >
+                              {copiedMessageId === message.id ? (
+                                <>
+                                  <svg className="w-3.5 h-3.5 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                                  </svg>
+                                  <span className="text-green-500">Copié</span>
+                                </>
+                              ) : (
+                                <>
+                                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                                  </svg>
+                                  Copier
+                                </>
+                              )}
+                            </button>
                           </div>
                         )}
                       </div>
-                      
-                      {message.sender === 'user' && (
-                        <div className="mt-1.5 px-1 flex items-center justify-end gap-2">
-                          <span className="text-xs text-[#999]">
-                            {new Date(message.timestamp).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
-                          </span>
-                          <div className="w-5 h-5 rounded-full bg-gradient-to-br from-[#B4A590] to-[#A49580] flex items-center justify-center">
-                            <svg className="w-3 h-3 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
-                            </svg>
-                          </div>
-                        </div>
-                      )}
+
+                      {/* Timestamps — pour tous les messages */}
+                      <div className={`mt-1.5 px-1 flex items-center gap-2 ${message.sender === 'user' ? 'justify-end' : 'justify-start'}`}>
+                        {message.sender === 'ai' && (
+                          <span className="text-xs text-[#999]">{formatTime(message.timestamp)}</span>
+                        )}
+                        {message.sender === 'user' && (
+                          <>
+                            <span className="text-xs text-[#999]">{formatTime(message.timestamp)}</span>
+                            <div className="w-5 h-5 rounded-full bg-gradient-to-br from-[#B4A590] to-[#A49580] flex items-center justify-center">
+                              <svg className="w-3 h-3 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+                              </svg>
+                            </div>
+                          </>
+                        )}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -448,7 +665,12 @@ export default function ChatInterface() {
                 ref={inputRef}
                 value={inputValue}
                 onChange={(e) => setInputValue(e.target.value)}
-                onKeyPress={handleKeyPress}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !isLoading) {
+                    e.preventDefault();
+                    handleSendMessage();
+                  }
+                }}
                 placeholder="Posez votre question sur vos prochains voyages..."
                 disabled={isLoading}
                 rows={1}
@@ -463,7 +685,7 @@ export default function ChatInterface() {
                   target.style.height = Math.min(target.scrollHeight, 128) + 'px';
                 }}
               />
-              
+
               <button
                 onClick={handleSendMessage}
                 disabled={isLoading || !inputValue.trim()}
@@ -482,7 +704,6 @@ export default function ChatInterface() {
                 )}
               </button>
             </div>
-          
           </div>
         </div>
       </main>
