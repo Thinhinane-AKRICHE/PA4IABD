@@ -200,6 +200,12 @@ export default function ChatInterface() {
     }
   };
 
+  // ============================================================
+  //  ENVOI D'UN MESSAGE — version STREAMING (réponse mot à mot)
+  //  Important : les effets de bord (started = true) sont FAITS
+  //  EN DEHORS de setMessages, sinon React Strict Mode (qui
+  //  exécute 2x les updaters en dev) annule l'affichage.
+  // ============================================================
   const handleSendMessage = async () => {
     const message = inputValue.trim();
     if (!message || isLoading) return;
@@ -221,20 +227,27 @@ export default function ChatInterface() {
     setIsLoading(true);
     setConnectionError(null);
 
-    // Deviner le tool qui sera appelé pour le message de chargement
+    // Message de chargement contextuel (affiché avant le 1er token)
     const lowerMsg = message.toLowerCase();
     if (lowerMsg.includes('hôtel') || lowerMsg.includes('hotel') || lowerMsg.includes('hébergement') || lowerMsg.includes('dormir')) {
       setLoadingMessage(TOOL_LOADING_MESSAGES.get_hotels_info);
     } else if (lowerMsg.includes('météo') || lowerMsg.includes('meteo') || lowerMsg.includes('temps') || lowerMsg.includes('climat')) {
       setLoadingMessage(TOOL_LOADING_MESSAGES.get_weather_info);
+    } else if (lowerMsg.includes('budget') || lowerMsg.includes('coûte') || lowerMsg.includes('coute') || lowerMsg.includes('prix')) {
+      setLoadingMessage("Calcul du budget en cours...");
+    } else if (lowerMsg.includes('vol') || lowerMsg.includes('avion')) {
+      setLoadingMessage("Recherche des vols...");
+    } else if (lowerMsg.includes('restaurant') || lowerMsg.includes('manger')) {
+      setLoadingMessage("Recherche des restaurants...");
     } else if (lowerMsg.includes('itinéraire') || lowerMsg.includes('programme') || lowerMsg.includes('organise') || lowerMsg.includes('jours')) {
       setLoadingMessage(TOOL_LOADING_MESSAGES.create_travel_plan);
-    } else if (lowerMsg.includes('pays') || lowerMsg.includes('capital') || lowerMsg.includes('monnaie') || lowerMsg.includes('information')) {
+    } else if (lowerMsg.includes('pays') || lowerMsg.includes('capital') || lowerMsg.includes('monnaie')) {
       setLoadingMessage(TOOL_LOADING_MESSAGES.get_country_info);
     } else {
       setLoadingMessage("Réflexion en cours...");
     }
 
+    // Bulle "typing" affichée jusqu'au 1er token
     const typingId = Date.now() + 1;
     setMessages(prev => [...prev, {
       id: typingId,
@@ -243,48 +256,77 @@ export default function ChatInterface() {
       timestamp: new Date()
     }]);
 
-    try {
-      const response: ChatResponse = await TravelBuddyAPI.chat(message, threadId);
+    const aiId = Date.now() + 2;
+    let started = false;   // un token est-il déjà arrivé ?
+    let acc = '';          // texte accumulé
 
-      if (response.thread_id) {
-        setThreadId(response.thread_id);
-      }
-
+    // Affiche le 1er morceau : retire la bulle "typing", crée le message IA
+    const showFirstChunk = (toolsUsed?: string[]) => {
       setMessages(prev => {
         const filtered = prev.filter(m => m.id !== typingId);
         return [...filtered, {
-          id: Date.now() + 2,
-          text: response.response,
+          id: aiId,
+          text: acc || '...',
           sender: 'ai',
           timestamp: new Date(),
-          toolsUsed: response.tools_used
+          ...(toolsUsed ? { toolsUsed } : {}),
         }];
       });
+    };
 
-      // Rafraîchir la liste des conversations (nouvelle conv. / nouvel ordre)
-      loadConversations();
-
+    try {
+      await TravelBuddyAPI.chatStream(
+        message,
+        threadId,
+        // ── onToken : un morceau de texte arrive ──
+        (tok: string) => {
+          acc += tok;
+          if (!started) {
+            // décision PRISE EN DEHORS de l'updater (pas d'effet de bord dedans)
+            started = true;
+            showFirstChunk();
+          } else {
+            setMessages(prev => prev.map(m => (m.id === aiId ? { ...m, text: acc } : m)));
+          }
+        },
+        // ── onDone : fin du streaming ──
+        (info: { thread_id: string; tools_used: string[] }) => {
+          if (info.thread_id) setThreadId(info.thread_id);
+          if (!started) {
+            // Cas rare : aucun token reçu → on crée quand même le message
+            started = true;
+            showFirstChunk(info.tools_used);
+          } else {
+            setMessages(prev => prev.map(m => (m.id === aiId ? { ...m, toolsUsed: info.tools_used } : m)));
+          }
+          loadConversations();
+        },
+        // ── onError : erreur côté serveur ──
+        (detail: string) => {
+          throw new Error(detail);
+        }
+      );
     } catch (error: any) {
       console.error('Erreur:', error);
 
       let errorMessage = "Désolé, une erreur est survenue. Veuillez réessayer.";
 
       if (error.message?.includes('Failed to fetch') || error.message?.includes('NetworkError')) {
-        errorMessage = "Impossible de contacter le serveur. Vérifiez votre connexion internet et que le backend est démarré.";
+        errorMessage = "Impossible de contacter le serveur. Vérifiez votre connexion et que le backend est démarré.";
         setConnectionError("Connexion au serveur perdue");
         setApiStatus('offline');
-      } else if (error.message?.includes('401')) {
+      } else if (error.message?.includes('401') || error.message?.includes('expirée')) {
         errorMessage = "Votre session a expiré. Veuillez vous reconnecter.";
       } else if (error.message?.includes('500')) {
-        errorMessage = "Le serveur a rencontré une erreur interne. L'équipe technique a été notifiée.";
+        errorMessage = "Le serveur a rencontré une erreur interne.";
       } else if (error.message) {
         errorMessage = `Erreur : ${error.message}`;
       }
 
       setMessages(prev => {
-        const filtered = prev.filter(m => m.id !== typingId);
+        const filtered = prev.filter(m => m.id !== typingId && m.id !== aiId);
         return [...filtered, {
-          id: Date.now() + 2,
+          id: Date.now() + 3,
           text: errorMessage,
           sender: 'ai',
           timestamp: new Date()

@@ -1,7 +1,11 @@
 """
 Routes pour le chat avec l'agent IA
 """
+import json
+import asyncio
+import threading
 from fastapi import APIRouter, HTTPException, Depends
+from fastapi.responses import StreamingResponse
 from psycopg.types.json import Json
 
 from models.chat import ChatRequest, ChatResponse, NewConversationResponse
@@ -56,7 +60,7 @@ async def chat(
     agent=Depends(get_agent),
 ):
     """
-    Endpoint principal pour discuter avec l'agent IA.
+    Endpoint principal pour discuter avec l'agent IA (réponse complète).
     Le profil utilisateur est chargé automatiquement par l'agent.
     """
     try:
@@ -68,7 +72,6 @@ async def chat(
             thread_id=request.thread_id,
         )
 
-        # Sauvegarde de l'échange pour l'historique (ne bloque pas la réponse)
         _save_conversation_turn(
             user_id=user_id,
             thread_id=result["thread_id"],
@@ -90,6 +93,109 @@ async def chat(
             status_code=500,
             detail=f"Erreur lors du traitement du message: {str(e)}",
         )
+
+
+@router.post("/stream")
+async def chat_stream(
+    request: ChatRequest,
+    current_user: dict = Depends(get_current_user),  # 🔒 JWT validation
+    agent=Depends(get_agent),
+):
+    """
+    Endpoint STREAMING (SSE) : renvoie la réponse token par token, SANS buffering.
+
+    L'agent (synchrone, avec PostgresSaver) tourne dans un thread séparé et "pousse"
+    chaque événement dans une file asyncio. Le générateur ASYNC lit la file et émet
+    immédiatement chaque morceau → le navigateur reçoit les tokens au fur et à mesure.
+
+    Format des lignes SSE : `data: {json}\\n\\n`, avec un champ "type" :
+      - "token" : {"type":"token","content":"..."}
+      - "done"  : {"type":"done","thread_id":...,"tools_used":[...]}
+      - "error" : {"type":"error","detail":"..."}
+    """
+    user_id = current_user["user_id"]
+    user_message = request.message
+    incoming_thread = request.thread_id
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    state = {"full_text": "", "thread_id": incoming_thread, "tools_used": []}
+
+    # ── Thread producteur : exécute l'agent synchrone et pousse les événements ──
+    def producer():
+        try:
+            for ev in agent.chat_stream(
+                message=user_message,
+                user_id=user_id,
+                thread_id=incoming_thread,
+            ):
+                etype = ev.get("type")
+                if etype == "token":
+                    state["full_text"] += ev.get("content", "")
+                elif etype == "done":
+                    state["thread_id"] = ev.get("thread_id", state["thread_id"])
+                    state["tools_used"] = ev.get("tools_used", [])
+                # Pousser l'événement vers la file (thread-safe via la boucle)
+                loop.call_soon_threadsafe(queue.put_nowait, ev)
+        except Exception as e:
+            print(f"❌ Erreur producteur /chat/stream: {e}")
+            loop.call_soon_threadsafe(
+                queue.put_nowait, {"type": "error", "detail": str(e)}
+            )
+        finally:
+            # Sentinelle de fin
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    threading.Thread(target=producer, daemon=True).start()
+
+    # ── Générateur ASYNC : lit la file et émet le SSE immédiatement ──
+    async def event_generator():
+        while True:
+            ev = await queue.get()
+            if ev is None:  # fin
+                break
+
+            etype = ev.get("type")
+            if etype == "token":
+                yield "data: " + json.dumps(
+                    {"type": "token", "content": ev.get("content", "")},
+                    ensure_ascii=False,
+                ) + "\n\n"
+            elif etype == "done":
+                yield "data: " + json.dumps(
+                    {"type": "done", "thread_id": ev.get("thread_id"),
+                     "tools_used": ev.get("tools_used", [])},
+                    ensure_ascii=False,
+                ) + "\n\n"
+            elif etype == "error":
+                yield "data: " + json.dumps(
+                    {"type": "error", "detail": ev.get("detail", "Erreur")},
+                    ensure_ascii=False,
+                ) + "\n\n"
+
+        # Sauvegarde de l'historique APRÈS le streaming (dans un thread → ne bloque pas)
+        if state["thread_id"] and state["full_text"]:
+            try:
+                await asyncio.to_thread(
+                    _save_conversation_turn,
+                    user_id,
+                    state["thread_id"],
+                    user_message,
+                    state["full_text"],
+                    state["tools_used"],
+                )
+            except Exception as e:
+                print(f"⚠️ Échec sauvegarde historique (stream): {e}")
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post("/new", response_model=NewConversationResponse)
@@ -154,7 +260,6 @@ async def get_conversation_history(
     """
     user_id = current_user["user_id"]
 
-    # Sécurité : le thread doit appartenir à cet utilisateur
     if not thread_id.startswith(f"user-{user_id}-"):
         raise HTTPException(
             status_code=403,
@@ -190,7 +295,7 @@ async def get_conversation_history(
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Erreur récupération historique: {str(e)}")
-    
+
 
 @router.delete("/conversations/{thread_id}")
 async def delete_conversation(

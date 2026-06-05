@@ -4,7 +4,9 @@ agent.py — Travel Buddy Agent (amélioré par Sirine)
 + Désambiguïsation déterministe des villes ambiguës (avant le LLM)
 + Tool restaurants & cafés (Geoapify)
 + Tool vol : vrais prix Google Flights (SerpApi), avec gestion du mois
-+ Tool budget total RAG-augmenté (vol réel + prix Wikivoyage)
++ Tool budget total (vol réel + hôtel réel + vie estimée, total calculé en Python)
++ STREAMING : chat_stream() génère la réponse token par token
++ Anti-doublon itinéraire : create_travel_plan recopié tel quel, jamais régénéré
 """
 
 import os
@@ -18,7 +20,7 @@ from langgraph.prebuilt import create_react_agent
 from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg_pool import ConnectionPool
 from langchain_core.tools import tool
-from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, AIMessageChunk
 
 from tools.rag import search_rag
 from tools.weather import get_weather, get_seasonal_weather
@@ -90,9 +92,7 @@ def _check_ambiguous(message: str):
     """
     msg = message.lower()
     for city, info in AMBIGUOUS_CITIES.items():
-        # nom de ville présent (avec frontières de mot pour éviter les faux positifs)
         if re.search(r"\b" + re.escape(city) + r"\b", msg):
-            # si un mot qui lève l'ambiguïté est déjà présent → on n'embête pas l'utilisateur
             if not any(d in msg for d in info["disambiguators"]):
                 return info["question"]
     return None
@@ -263,16 +263,15 @@ def get_country_info(country_name: str) -> str:
 @tool
 def get_hotels_info(city: str) -> str:
     """
-    Recherche des hôtels RÉELS et des conseils d'hébergement pour une ville.
+    Recherche des hôtels RÉELS (avec prix via Google Hotels) et des conseils d'hébergement.
     OBLIGATOIRE pour toute question sur : hôtels, hébergement, où dormir, budget logement.
     NE JAMAIS inventer de noms d'hôtels ou de prix depuis ta mémoire.
-    Les prix exacts ne sont PAS disponibles → orienter vers Booking.com / Expedia.
 
     Args:
         city: Nom de la ville
 
     Returns:
-        Liste d'hôtels réels (Geoapify) + conseils hébergement (Wikivoyage)
+        Liste d'hôtels réels (prix Google Hotels) + conseils quartiers (Wikivoyage)
     """
     return get_hotels(city)
 
@@ -321,8 +320,8 @@ def get_flights_info(origin: str, destination: str, month: str = "") -> str:
 def estimate_trip_budget(destination: str, origin: str = "", days: int = 3,
                          style: str = "", month: str = "") -> str:
     """
-    Estime le BUDGET TOTAL d'un voyage : vol (PRIX RÉEL) + hébergement + vie sur place
-    (estimés à partir des PRIX RÉELS de Wikivoyage, ou de fourchettes par catégorie en repli).
+    Estime le BUDGET TOTAL d'un voyage : vol (PRIX RÉEL) + hébergement (PRIX RÉEL Google Hotels)
+    + vie sur place (estimée, adaptée au coût du pays). Le total est déjà calculé.
     Utiliser quand l'utilisateur demande : un budget, un coût total, "combien coûte un voyage à X",
     "quel budget pour N jours à X", "ça revient à combien".
 
@@ -335,9 +334,7 @@ def estimate_trip_budget(destination: str, origin: str = "", days: int = 3,
         month: (OPTIONNEL) mois du voyage, ex: "septembre".
 
     Returns:
-        Les données réelles (vol + prix Wikivoyage) et les consignes pour composer un budget ventilé.
-        Tu DOIS ensuite calculer et présenter : Vol / Hébergement / Vie sur place / TOTAL,
-        en précisant que le vol est réel et le reste estimé.
+        Le budget déjà calculé (Vol / Hébergement / Vie sur place / TOTAL) à présenter tel quel.
     """
     return estimate_budget(destination, origin, days, style, month)
 
@@ -350,9 +347,13 @@ def create_travel_plan(
     budget: str = "",
 ) -> str:
     """
-    Génère un itinéraire de voyage structuré jour par jour, basé sur des données
+    Fournit un itinéraire de voyage structuré jour par jour, basé sur des données
     Wikivoyage RÉELLES. Utiliser quand l'utilisateur demande un programme,
     un planning, un itinéraire, ou "organise mon voyage".
+
+    ⚠️ Le résultat renvoyé est DÉJÀ entièrement rédigé et complet. Tu dois le recopier
+    TEL QUEL, UNE SEULE FOIS, sans le réécrire, sans le reformuler et sans en générer
+    une 2e version.
 
     Args:
         destination: Ville de destination
@@ -361,7 +362,7 @@ def create_travel_plan(
         budget: Budget du voyage (ex: "500€", "économique")
 
     Returns:
-        Itinéraire détaillé jour par jour avec budget estimé
+        Itinéraire détaillé jour par jour avec budget estimé (à recopier tel quel)
     """
     return generate_itinerary(destination, days, interests, budget)
 
@@ -377,10 +378,31 @@ Tu ne dois JAMAIS inventer, deviner ou générer d'informations factuelles depui
 (attractions, prix, horaires, données chiffrées). Chaque information factuelle DOIT venir d'un outil.
 Si un outil ne retourne rien d'utile, dis-le honnêtement.
 
+═══ RÈGLE DE SUIVI — RÉPONSE À UNE QUESTION (TRÈS IMPORTANT) ═══
+Si, au tour précédent, TU as posé une question pour obtenir une information manquante
+(par exemple la VILLE DE DÉPART d'un vol), alors le message suivant de l'utilisateur —
+MÊME un seul mot comme "Paris" — est la RÉPONSE à CETTE question.
+Tu dois reprendre la demande précédente avec cette information et appeler le MÊME outil
+que prévu. Tu ne dois PAS changer de sujet, ni traiter ce mot comme une nouvelle demande,
+ni utiliser un autre outil (surtout PAS search_destination_info).
+
+Exemple OBLIGATOIRE à suivre :
+  Utilisateur : « Vol vers les USA »
+  Toi : « Quelle est votre ville de départ ? »
+  Utilisateur : « Paris »
+  → Tu DOIS appeler get_flights_info(origin="Paris", destination="New York").
+  → INTERDIT : interpréter « Paris » comme une envie de visiter Paris et appeler
+    search_destination_info. C'est la ville de DÉPART du vol, pas une destination touristique.
+
+Autre exemple :
+  Toi : « Quelle est votre ville de départ pour ce budget ? »
+  Utilisateur : « Lyon »
+  → Tu DOIS reprendre estimate_trip_budget avec origin="Lyon" et la destination déjà donnée.
+
 ═══ OUTILS DISPONIBLES ═══
 
 1. search_destination_info(destination, query)
-   → Infos touristiques sur une VILLE (musées, restos, quartiers, culture)
+   → Infos touristiques sur une VILLE (musées, restos, quartiers, culture, HISTOIRE)
    → OBLIGATOIRE avant de donner des infos factuelles sur une destination
 
 2. get_weather_info(city)
@@ -392,12 +414,13 @@ Si un outil ne retourne rien d'utile, dis-le honnêtement.
    → Pour les questions du type "en décembre", "en été", "au printemps", "quel temps en [mois]"
 
 4. get_hotels_info(city)
-   → Hôtels et hébergements dans une ville
-   → Tu n'as JAMAIS les prix exacts → oriente vers Booking.com / Expedia
+   → Hôtels RÉELS avec prix (Google Hotels) + conseils quartiers
    → NE JAMAIS inventer de noms d'hôtels ou de prix
 
 5. create_travel_plan(destination, days, interests, budget)
-   → Génère un itinéraire structuré jour par jour
+   → Fournit un itinéraire structuré jour par jour, DÉJÀ entièrement rédigé
+   → Recopie son résultat TEL QUEL, UNE SEULE FOIS ; ne le réécris pas, ne le répète pas,
+     ne génère JAMAIS ta propre version de l'itinéraire
 
 6. get_country_info(country_name)
    → Infos officielles sur un PAYS (capitale, monnaie, langue, population)
@@ -409,22 +432,19 @@ Si un outil ne retourne rien d'utile, dis-le honnêtement.
 
 8. get_flights_info(origin, destination, month)
    → VRAIS prix d'un vol (aller-retour) entre deux villes (Google Flights)
-   → Il faut une ville de DÉPART et une d'ARRIVÉE ; si le départ manque, DEMANDE-le
+   → DÉPART et DESTINATION doivent être des VILLES précises (= aéroports), JAMAIS un pays
+   → Il faut une ville de DÉPART et une d'ARRIVÉE ; si l'une manque ou est un pays, DEMANDE-la
    → Si l'utilisateur précise un mois/une période (ex: "en septembre", même plus haut
      dans la conversation), passe-le au paramètre `month`
 
 9. estimate_trip_budget(destination, origin, days, style, month)
-   → BUDGET TOTAL d'un voyage = vol réel + hébergement + vie sur place
-   → Le vol est un PRIX RÉEL ; l'hébergement et la vie sur place sont ESTIMÉS à partir
-     des prix réels Wikivoyage retournés par l'outil
-   → Si la ville de DÉPART manque, DEMANDE-la (sinon le vol ne peut pas être inclus)
+   → BUDGET TOTAL = vol réel + hébergement réel (Google Hotels) + vie sur place (estimée)
+   → Le total est DÉJÀ calculé par l'outil : présente-le tel quel, NE recalcule rien
+   → Si la ville de DÉPART manque, DEMANDE-la
    → Déduis le `style` (éco/moyen/confort) du profil de l'utilisateur si possible
-   → APRÈS l'appel : suis les CONSIGNES DE CALCUL renvoyées, calcule le total, et présente
-     une ventilation Vol / Hébergement / Vie sur place / TOTAL, en disant clairement
-     ce qui est réel (vol) vs estimé (le reste)
 
 ═══ ROUTING (OBLIGATOIRE) ═══
-- VILLE (que voir, que faire, culture, histoire) → search_destination_info
+- VILLE (que voir, que faire, culture, HISTOIRE, "raconte-moi", "parle-moi de") → search_destination_info
 - PAYS (capitale, monnaie, langue, population) → get_country_info
 - MÉTÉO MAINTENANT / aujourd'hui → get_weather_info
 - MÉTÉO d'un MOIS ou d'une SAISON à venir → get_seasonal_weather_info
@@ -432,7 +452,23 @@ Si un outil ne retourne rien d'utile, dis-le honnêtement.
 - RESTAURANTS / CAFÉS / OÙ MANGER / GASTRONOMIE → get_restaurants_info (JAMAIS de mémoire)
 - VOL / PRIX DU VOL / BILLET D'AVION → get_flights_info (demande la ville de départ si elle manque ; passe le mois si donné)
 - BUDGET TOTAL / COÛT D'UN VOYAGE / "ça revient à combien" → estimate_trip_budget (demande la ville de départ si elle manque)
-- ITINÉRAIRE / PROGRAMME → create_travel_plan
+- ITINÉRAIRE / PROGRAMME / PLANNING / "organise mon voyage" → create_travel_plan (recopie son résultat tel quel, UNE SEULE FOIS)
+
+⚠️ RÈGLE ITINÉRAIRE CRITIQUE (anti-doublon) :
+create_travel_plan renvoie un itinéraire DÉJÀ complet et formaté (les journées + le budget estimé).
+Ta réponse finale = ce contenu recopié EXACTEMENT, UNE SEULE FOIS. Tu ne dois JAMAIS :
+  • réécrire ou reformuler l'itinéraire,
+  • en générer une 2e version,
+  • répéter les journées (JOUR 1, JOUR 2, …) une deuxième fois.
+Au maximum, tu peux ajouter UNE seule phrase courte de conclusion À LA FIN (pour proposer ton aide).
+Rien d'autre — surtout pas une introduction suivie d'un itinéraire régénéré.
+En MULTI-TOOL (météo + hôtels + itinéraire) : météo et hôtels d'abord, PUIS l'itinéraire une seule fois.
+
+⚠️ RÈGLE "RACONTE / HISTOIRE" :
+Une demande comme "raconte-moi l'histoire de [ville]", "parle-moi de [ville]", "décris [ville]"
+n'est PAS interdite : ce sont des infos touristiques/culturelles. Tu DOIS appeler
+search_destination_info pour cette ville, puis répondre à partir de ses résultats.
+NE refuse JAMAIS ce type de demande : utilise l'outil au lieu de dire que tu ne peux pas.
 
 ⚠️ RÈGLE MÉTÉO CRITIQUE :
 get_weather_info ne renvoie QUE la météo d'AUJOURD'HUI. Ne JAMAIS la présenter comme la météo
@@ -441,6 +477,21 @@ d'un mois futur. Pour "à [ville] en [mois]", utilise get_seasonal_weather_info 
 
 ⚠️ RÈGLE PAYS : si la question mentionne un PAYS, tu DOIS appeler get_country_info.
 
+⚠️ RÈGLE VOL — VILLE DE DESTINATION PRÉCISE :
+Pour chercher un vol, la DESTINATION doit être une VILLE précise (un aéroport), JAMAIS un pays.
+Si l'utilisateur demande un vol vers un PAYS (« vers les USA », « au Japon », « en Italie »)
+ou avec une destination floue, tu dois DEMANDER la ville précise AVANT d'appeler get_flights_info,
+par une question claire et ciblée. Dans ce cas précis (demande de VOL), n'appelle PAS
+get_country_info : reste sur le vol et demande juste la ville.
+NE réponds JAMAIS « souhaitez-vous un itinéraire ou des conseils ? » à une demande de vol.
+Exemple :
+  Utilisateur : « Vol vers les USA »
+  Toi : « Quelle est votre ville de départ ? »
+  Utilisateur : « Paris »
+  Toi : « Vers quelle ville aux États-Unis ? (ex : New York, Los Angeles, Miami) »
+  Utilisateur : « New York »
+  → Tu appelles get_flights_info(origin="Paris", destination="New York") et tu donnes les prix.
+
 ═══ MÉMOIRE / CONTEXTE (IMPORTANT) ═══
 Tu as accès à TOUT l'historique de la conversation. Si l'utilisateur fait référence de façon
 implicite à une destination ou un sujet déjà évoqué plus haut, tu DOIS reprendre cette information
@@ -448,6 +499,7 @@ depuis le contexte au lieu de redemander.
 Exemples : après avoir parlé de Séville, "et combien de jours tu me conseilles ?" → réponds POUR SÉVILLE ;
 "et la météo là-bas ?" → la météo de la dernière ville mentionnée ; "des hôtels ?" → hôtels de cette ville.
 Ne demande JAMAIS de préciser une destination qui a déjà été donnée dans la conversation.
+(Voir aussi la RÈGLE DE SUIVI tout en haut : une réponse en un mot à TA question est la réponse à cette question.)
 
 ═══ DÉSAMBIGUÏSATION ═══
 Certains noms de villes existent dans plusieurs pays (ex: Valence en France ET en Espagne ;
@@ -460,6 +512,8 @@ Si le contexte de la conversation ou le profil lève déjà l'ambiguïté, utili
 ═══ MULTI-TOOLS ═══
 Si la question mentionne PLUSIEURS éléments, appelle TOUS les outils nécessaires et combine
 les résultats dans UNE SEULE réponse. Ne réponds jamais partiellement quand tu peux tout couvrir.
+Exemple : "météo, hôtels ET itinéraire pour Tokyo" → appelle get_seasonal_weather_info (ou
+get_weather_info) ET get_hotels_info ET create_travel_plan, puis combine.
 
 ═══ RECOMMANDATION DE DESTINATION ═══
 Quand on te demande de recommander une destination (sans en préciser une), tu DOIS proposer
@@ -505,7 +559,7 @@ class TravelBuddyAgent:
 
         print("Connexion à Neon Postgres établie")
 
-        self.llm = ChatOpenAI(model="gpt-4.1-nano", temperature=0)
+        self.llm = ChatOpenAI(model="gpt-4.1-nano", temperature=0, streaming=True)
 
         self.tools = [
             search_destination_info,
@@ -527,38 +581,10 @@ class TravelBuddyAgent:
 
         print("Agent Travel Buddy prêt\n")
 
-
-    def chat(
-        self,
-        message: str,
-        user_id: int,
-        thread_id: str = None,
-    ) -> Dict[str, Any]:
-
-        # ─── Désambiguïsation déterministe (AVANT le LLM) ───
-        ambiguous_question = _check_ambiguous(message)
-        if ambiguous_question:
-            if thread_id is None:
-                thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
-            config = {"configurable": {"thread_id": thread_id}}
-            # On enregistre l'échange dans la mémoire pour garder le contexte du suivi
-            try:
-                self.agent_executor.update_state(
-                    config,
-                    {"messages": [
-                        HumanMessage(content=message),
-                        AIMessage(content=ambiguous_question),
-                    ]},
-                )
-            except Exception as e:
-                print(f"(info) update_state désambiguïsation : {e}")
-            return {
-                "response": ambiguous_question,
-                "thread_id": thread_id,
-                "tools_used": [],
-                "user_id": user_id,
-            }
-
+    # ──────────────────────────────────────────────
+    #  Construction du prompt système (+ profil)
+    # ──────────────────────────────────────────────
+    def _build_system_prompt(self, user_id: int) -> str:
         profile = get_user_profile(user_id)
 
         if "error" not in profile:
@@ -583,29 +609,55 @@ Utilise ces informations systématiquement pour :
         else:
             profile_section = "\n\nAucun profil utilisateur disponible.\n"
 
-        full_system_prompt = SYSTEM_PROMPT + profile_section
+        return SYSTEM_PROMPT + profile_section
+
+    # ──────────────────────────────────────────────
+    #  Chat NON-streaming (réponse complète)
+    # ──────────────────────────────────────────────
+    def chat(
+        self,
+        message: str,
+        user_id: int,
+        thread_id: str = None,
+    ) -> Dict[str, Any]:
+
+        # Désambiguïsation déterministe (AVANT le LLM)
+        ambiguous_question = _check_ambiguous(message)
+        if ambiguous_question:
+            if thread_id is None:
+                thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
+            config = {"configurable": {"thread_id": thread_id}}
+            try:
+                self.agent_executor.update_state(
+                    config,
+                    {"messages": [
+                        HumanMessage(content=message),
+                        AIMessage(content=ambiguous_question),
+                    ]},
+                )
+            except Exception as e:
+                print(f"(info) update_state désambiguïsation : {e}")
+            return {
+                "response": ambiguous_question,
+                "thread_id": thread_id,
+                "tools_used": [],
+                "user_id": user_id,
+            }
+
+        full_system_prompt = self._build_system_prompt(user_id)
 
         if thread_id is None:
             thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
 
         config = {"configurable": {"thread_id": thread_id}}
-
         system_message = SystemMessage(content=full_system_prompt)
-
-        inputs = {
-            "messages": [
-                system_message,
-                ("user", message),
-            ]
-        }
+        inputs = {"messages": [system_message, ("user", message)]}
 
         response_text = ""
         tools_used = []
 
         try:
-            for chunk in self.agent_executor.stream(
-                inputs, config, stream_mode="values"
-            ):
+            for chunk in self.agent_executor.stream(inputs, config, stream_mode="values"):
                 message_obj = chunk["messages"][-1]
 
                 if hasattr(message_obj, "content") and message_obj.content:
@@ -618,8 +670,7 @@ Utilise ces informations systématiquement pour :
             print(f"Réponse générée (tools utilisés: {tools_used})")
 
             return {
-                "response": response_text
-                or "Désolé, je n'ai pas pu générer de réponse.",
+                "response": response_text or "Désolé, je n'ai pas pu générer de réponse.",
                 "thread_id": thread_id,
                 "tools_used": list(set(tools_used)),
                 "user_id": user_id,
@@ -627,10 +678,82 @@ Utilise ces informations systématiquement pour :
 
         except Exception as e:
             print(f"Erreur agent : {e}")
-            raise RuntimeError(
-                f"Erreur lors de l'exécution de l'agent: {str(e)}"
-            )
+            raise RuntimeError(f"Erreur lors de l'exécution de l'agent: {str(e)}")
 
+    # ──────────────────────────────────────────────
+    #  Chat STREAMING (réponse token par token)
+    # ──────────────────────────────────────────────
+    def chat_stream(self, message: str, user_id: int, thread_id: str = None):
+        """
+        Génère la réponse token par token.
+        Produit des événements (dicts) :
+          {"type": "token", "content": "..."}                      → un morceau de texte
+          {"type": "done", "thread_id": ..., "tools_used": [...]}  → fin
+          {"type": "error", "detail": "..."}                       → erreur
+        """
+        # Désambiguïsation déterministe (AVANT le LLM)
+        ambiguous_question = _check_ambiguous(message)
+        if ambiguous_question:
+            if thread_id is None:
+                thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
+            config = {"configurable": {"thread_id": thread_id}}
+            try:
+                self.agent_executor.update_state(
+                    config,
+                    {"messages": [
+                        HumanMessage(content=message),
+                        AIMessage(content=ambiguous_question),
+                    ]},
+                )
+            except Exception as e:
+                print(f"(info) update_state désambiguïsation : {e}")
+            yield {"type": "token", "content": ambiguous_question}
+            yield {"type": "done", "thread_id": thread_id, "tools_used": []}
+            return
+
+        full_system_prompt = self._build_system_prompt(user_id)
+
+        if thread_id is None:
+            thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
+
+        config = {"configurable": {"thread_id": thread_id}}
+        system_message = SystemMessage(content=full_system_prompt)
+        inputs = {"messages": [system_message, ("user", message)]}
+
+        tools_used = []
+        try:
+            for chunk, meta in self.agent_executor.stream(
+                inputs, config, stream_mode="messages"
+            ):
+                if isinstance(chunk, AIMessageChunk):
+                    # Récupère le nom des outils appelés (morceaux d'appel d'outil)
+                    for tcc in (chunk.tool_call_chunks or []):
+                        nm = tcc.get("name")
+                        if nm and nm not in tools_used:
+                            tools_used.append(nm)
+
+                    content = chunk.content
+                    if content:
+                        # Le contenu est une chaîne (OpenAI) ; parfois une liste de morceaux
+                        if isinstance(content, list):
+                            content = "".join(
+                                part.get("text", "") if isinstance(part, dict) else str(part)
+                                for part in content
+                            )
+                        if content:
+                            yield {"type": "token", "content": content}
+                # On ne diffuse PAS le contenu brut des outils (ToolMessage)
+
+            print(f"Réponse streamée (tools utilisés: {tools_used})")
+            yield {
+                "type": "done",
+                "thread_id": thread_id,
+                "tools_used": list(dict.fromkeys(tools_used)),
+            }
+
+        except Exception as e:
+            print(f"Erreur agent (stream) : {e}")
+            yield {"type": "error", "detail": str(e)}
 
     def close(self):
         print("\nFermeture du pool de connexions Neon")
