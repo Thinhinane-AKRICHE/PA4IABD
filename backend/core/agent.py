@@ -7,6 +7,8 @@ agent.py — Travel Buddy Agent (amélioré par Sirine)
 + Tool budget total (vol réel + hôtel réel + vie estimée, total calculé en Python)
 + STREAMING : chat_stream() génère la réponse token par token
 + Anti-doublon itinéraire : create_travel_plan recopié tel quel, jamais régénéré
++ Choix du fournisseur de modèle via l'usine get_llm (OpenAI / Mistral / HuggingFace)
++ Cache d'agents par fournisseur (un agent créé une seule fois par provider)
 """
 
 import os
@@ -21,6 +23,9 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg_pool import ConnectionPool
 from langchain_core.tools import tool
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, AIMessageChunk
+
+from core.config import settings
+from core.llm_factory import get_llm
 
 from tools.rag import search_rag
 from tools.weather import get_weather, get_seasonal_weather
@@ -559,8 +564,6 @@ class TravelBuddyAgent:
 
         print("Connexion à Neon Postgres établie")
 
-        self.llm = ChatOpenAI(model="gpt-4.1-nano", temperature=0, streaming=True)
-
         self.tools = [
             search_destination_info,
             get_weather_info,
@@ -573,13 +576,36 @@ class TravelBuddyAgent:
             create_travel_plan,
         ]
 
-        self.agent_executor = create_react_agent(
-            self.llm,
-            self.tools,
-            checkpointer=self.memory,
-        )
+        # Cache des agents par fournisseur (openai / mistral / huggingface).
+        # On crée UN agent par fournisseur, une seule fois, à la demande.
+        self._executors = {}
+
+        # On pré-construit l'agent par défaut (OpenAI) pour valider au démarrage.
+        self.agent_executor = self._get_executor(settings.DEFAULT_LLM_PROVIDER)
 
         print("Agent Travel Buddy prêt\n")
+
+    # ──────────────────────────────────────────────
+    #  Récupère (ou crée) l'agent pour un fournisseur donné
+    # ──────────────────────────────────────────────
+    def _get_executor(self, provider: str = ""):
+        """
+        Renvoie l'agent correspondant au fournisseur demandé (openai / mistral /
+        huggingface). Il est créé UNE seule fois puis réutilisé (mis en cache).
+        Si aucun fournisseur n'est précisé → fournisseur par défaut (config.py).
+        """
+        provider = (provider or settings.DEFAULT_LLM_PROVIDER).lower()
+
+        if provider not in self._executors:
+            llm = get_llm(provider, streaming=True)
+            self._executors[provider] = create_react_agent(
+                llm,
+                self.tools,
+                checkpointer=self.memory,
+            )
+            print(f"Agent créé pour le fournisseur : {provider}")
+
+        return self._executors[provider]
 
     # ──────────────────────────────────────────────
     #  Construction du prompt système (+ profil)
@@ -619,7 +645,11 @@ Utilise ces informations systématiquement pour :
         message: str,
         user_id: int,
         thread_id: str = None,
+        provider: str = "",
     ) -> Dict[str, Any]:
+
+        # On choisit l'agent du fournisseur demandé (OpenAI par défaut)
+        executor = self._get_executor(provider)
 
         # Désambiguïsation déterministe (AVANT le LLM)
         ambiguous_question = _check_ambiguous(message)
@@ -628,7 +658,7 @@ Utilise ces informations systématiquement pour :
                 thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
             config = {"configurable": {"thread_id": thread_id}}
             try:
-                self.agent_executor.update_state(
+                executor.update_state(
                     config,
                     {"messages": [
                         HumanMessage(content=message),
@@ -657,7 +687,7 @@ Utilise ces informations systématiquement pour :
         tools_used = []
 
         try:
-            for chunk in self.agent_executor.stream(inputs, config, stream_mode="values"):
+            for chunk in executor.stream(inputs, config, stream_mode="values"):
                 message_obj = chunk["messages"][-1]
 
                 if hasattr(message_obj, "content") and message_obj.content:
@@ -683,7 +713,7 @@ Utilise ces informations systématiquement pour :
     # ──────────────────────────────────────────────
     #  Chat STREAMING (réponse token par token)
     # ──────────────────────────────────────────────
-    def chat_stream(self, message: str, user_id: int, thread_id: str = None):
+    def chat_stream(self, message: str, user_id: int, thread_id: str = None, provider: str = ""):
         """
         Génère la réponse token par token.
         Produit des événements (dicts) :
@@ -691,6 +721,9 @@ Utilise ces informations systématiquement pour :
           {"type": "done", "thread_id": ..., "tools_used": [...]}  → fin
           {"type": "error", "detail": "..."}                       → erreur
         """
+        # On choisit l'agent du fournisseur demandé (OpenAI par défaut)
+        executor = self._get_executor(provider)
+
         # Désambiguïsation déterministe (AVANT le LLM)
         ambiguous_question = _check_ambiguous(message)
         if ambiguous_question:
@@ -698,7 +731,7 @@ Utilise ces informations systématiquement pour :
                 thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
             config = {"configurable": {"thread_id": thread_id}}
             try:
-                self.agent_executor.update_state(
+                executor.update_state(
                     config,
                     {"messages": [
                         HumanMessage(content=message),
@@ -722,7 +755,7 @@ Utilise ces informations systématiquement pour :
 
         tools_used = []
         try:
-            for chunk, meta in self.agent_executor.stream(
+            for chunk, meta in executor.stream(
                 inputs, config, stream_mode="messages"
             ):
                 if isinstance(chunk, AIMessageChunk):

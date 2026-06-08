@@ -12,13 +12,15 @@ class ChatRequest(BaseModel):
     """
     message: str = Field(..., description="Message de l'utilisateur")
     thread_id: Optional[str] = Field(None, description="ID de la conversation (optionnel)")
-    
+    provider: Optional[str] = Field(None, description="Fournisseur de modèle: openai, mistral ou huggingface (optionnel, défaut openai)")
+
     model_config = {
         "json_schema_extra": {
             "examples": [
                 {
                     "message": "Je cherche un hôtel à Paris",
-                    "thread_id": None
+                    "thread_id": None,
+                    "provider": "openai"
                 }
             ]
         }
@@ -33,7 +35,7 @@ class ChatResponse(BaseModel):
     thread_id: str = Field(..., description="ID de la conversation")
     tools_used: List[str] = Field(default_factory=list, description="Liste des outils utilisés par l'agent")
     user_id: int = Field(..., description="ID de l'utilisateur (pour information)")
-    
+
     model_config = {
         "json_schema_extra": {
             "examples": [
@@ -54,7 +56,7 @@ class NewConversationResponse(BaseModel):
     """
     thread_id: str = Field(..., description="ID de la nouvelle conversation")
     message: str = Field(..., description="Message de confirmation")
-    
+
     model_config = {
         "json_schema_extra": {
             "examples": [

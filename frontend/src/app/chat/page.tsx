@@ -51,6 +51,8 @@ export default function ChatInterface() {
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [copiedMessageId, setCopiedMessageId] = useState<number | null>(null);
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  // Fournisseur de modèle choisi par l'utilisateur (openai par défaut)
+  const [selectedProvider, setSelectedProvider] = useState('openai');
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const hasCheckedAuth = useRef(false);
@@ -304,7 +306,9 @@ export default function ChatInterface() {
         // ── onError : erreur côté serveur ──
         (detail: string) => {
           throw new Error(detail);
-        }
+        },
+        // ── provider : le modèle choisi dans le menu déroulant ──
+        selectedProvider
       );
     } catch (error: any) {
       console.error('Erreur:', error);
@@ -702,6 +706,24 @@ export default function ChatInterface() {
         {/* Input Area */}
         <div className="border-t border-[#E5E5DC] bg-white">
           <div className="max-w-3xl mx-auto px-4 py-4">
+            {/* Sélecteur de modèle d'IA */}
+            <div className="flex items-center gap-2 mb-2">
+              <svg className="w-3.5 h-3.5 text-[#999]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
+              </svg>
+              <span className="text-xs text-[#999]">Modèle :</span>
+              <select
+                value={selectedProvider}
+                onChange={(e) => setSelectedProvider(e.target.value)}
+                disabled={isLoading}
+                className="text-xs border border-[#E5E5DC] rounded-lg px-2 py-1 bg-white text-[#2D2D2D] focus:outline-none focus:border-[#C4B5A0] disabled:opacity-50 cursor-pointer"
+                title="Choisir le modèle d'IA"
+              >
+                <option value="openai">OpenAI (GPT)</option>
+                <option value="mistral">Mistral</option>
+              </select>
+            </div>
+
             <div className="relative flex items-end gap-2 bg-white border border-[#E5E5DC] rounded-2xl p-2 focus-within:border-[#C4B5A0] transition-colors shadow-sm">
               <textarea
                 ref={inputRef}

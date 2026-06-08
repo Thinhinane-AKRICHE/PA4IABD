@@ -70,6 +70,7 @@ async def chat(
             message=request.message,
             user_id=user_id,
             thread_id=request.thread_id,
+            provider=request.provider,  # ← choix du modèle (openai par défaut)
         )
 
         _save_conversation_turn(
@@ -116,6 +117,7 @@ async def chat_stream(
     user_id = current_user["user_id"]
     user_message = request.message
     incoming_thread = request.thread_id
+    incoming_provider = request.provider  # ← choix du modèle (openai par défaut)
 
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
@@ -128,6 +130,7 @@ async def chat_stream(
                 message=user_message,
                 user_id=user_id,
                 thread_id=incoming_thread,
+                provider=incoming_provider,  # ← on transmet le choix à l'agent
             ):
                 etype = ev.get("type")
                 if etype == "token":

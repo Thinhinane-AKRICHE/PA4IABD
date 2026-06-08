@@ -10,6 +10,10 @@ langchain-community==0.3.5
 langgraph==0.2.45
 langgraph-checkpoint-postgres==2.0.6
 
+# Multi-modèles : Mistral (léger, API distante)
+# NB : HuggingFace (langchain-huggingface) tire tout PyTorch + CUDA (plusieurs Go) → volontairement non inclus
+langchain-mistralai>=0.2,<0.3
+
 # Database
 psycopg[binary,pool]==3.2.3
 psycopg-pool==3.2.3
