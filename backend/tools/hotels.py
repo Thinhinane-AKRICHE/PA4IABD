@@ -3,7 +3,7 @@ import requests
 from datetime import date, timedelta
 from dotenv import load_dotenv
 from tools.rag import search_rag
-from tools.photos import get_place_photos, format_photos_markdown, append_photos_block
+from tools.photos import get_place_photos, filter_reachable_photos
 
 load_dotenv()
 
@@ -137,16 +137,31 @@ def search_hotels(lat: float, lon: float, limit: int = 10, radius: int = 15000):
         return []
 
 
-def get_hotels_geoapify(city: str):
+def _build_hotel_card(nom: str, infos_line: str, subtitle: str, photos: list[str]) -> str:
     """
-    Récupère les hôtels via Geoapify avec fallback progressif.
-    Renvoie (texte, liste_de_photos).
-    Les photos sont récupérées via Google Places (limité aux 5 premiers hôtels
-    pour éviter un nombre d'appels API trop élevé).
+    Construit une carte Markdown pour UN hôtel : nom en titre, infos (prix/note/
+    adresse) juste en dessous, puis SES photos juste après. Chaque hôtel est
+    ainsi visuellement séparé et ses photos ne sont jamais mélangées avec
+    celles d'un autre hôtel.
+    """
+    card = f"### {nom}\n"
+    if subtitle:
+        card += f"{subtitle}\n"
+    if infos_line:
+        card += f"{infos_line}\n"
+    if photos:
+        card += "\n" + " ".join(f"![{nom}]({url})" for url in photos) + "\n"
+    return card
+
+
+def get_hotels_geoapify(city: str) -> str:
+    """
+    Récupère les hôtels via Geoapify avec fallback progressif, sous forme de
+    cartes Markdown (une par hôtel, photos incluses juste en dessous).
     """
     coords = geocode_location(city)
     if coords is None:
-        return f"Impossible de localiser '{city}'.", []
+        return f"Impossible de localiser '{city}'."
 
     lat, lon = coords
 
@@ -157,31 +172,31 @@ def get_hotels_geoapify(city: str):
             break
 
     if not hotels:
-        return f"Aucun hôtel trouvé pour '{city}' via Geoapify.", []
+        return f"Aucun hôtel trouvé pour '{city}' via Geoapify."
 
-    lignes = [f"Hôtels à {city} (via Geoapify) :"]
-    all_photos = []
+    cards = [f"Hôtels à {city} (via Geoapify) :\n"]
     for idx, h in enumerate(hotels[:10]):
-        lignes.append(f"  • {h['nom']}")
-        lignes.append(f"    {h['adresse']}")
+        photos = []
         if idx < 5:
             try:
-                photos = get_place_photos(f"{h['nom']} {city}", max_photos=2)
+                raw_photos = get_place_photos(f"{h['nom']} {city}", max_photos=2)
+                photos = filter_reachable_photos(raw_photos, max_photos=2)
             except Exception as e:
                 print(f"Photos hôtel indisponibles pour '{h['nom']}' : {e}")
                 photos = []
-            all_photos.extend(photos)
 
-    return "\n".join(lignes), all_photos
+        cards.append(_build_hotel_card(h["nom"], infos_line="", subtitle=h["adresse"], photos=photos))
+
+    return "\n".join(cards)
 
 
 def get_hotels_serpapi(city: str, check_in: str = "", check_out: str = "", limit: int = 6):
     """
-    Récupère de VRAIS hôtels avec PRIX ET PHOTOS via SerpApi Google Hotels.
-    Renvoie (texte, liste_de_photos), ou (None, []) si indisponible.
+    Récupère de VRAIS hôtels avec PRIX ET PHOTOS via SerpApi Google Hotels,
+    sous forme de cartes Markdown (une par hôtel). Renvoie None si indisponible.
     """
     if not SERPAPI_API_KEY:
-        return None, []
+        return None
 
     if not check_in:
         check_in = (date.today() + timedelta(days=30)).isoformat()
@@ -205,10 +220,10 @@ def get_hotels_serpapi(city: str, check_in: str = "", check_out: str = "", limit
         data = response.json()
     except Exception as e:
         print(f"SerpApi Hotels indisponible : {type(e).__name__}: {e}")
-        return None, []
+        return None
 
     if not isinstance(data, dict) or data.get("error"):
-        return None, []
+        return None
 
     props = data.get("properties") or []
     hotels = []
@@ -222,61 +237,62 @@ def get_hotels_serpapi(city: str, check_in: str = "", check_out: str = "", limit
         if not classe and p.get("extracted_hotel_class"):
             classe = f"{p.get('extracted_hotel_class')} étoiles"
 
-        # Photos déjà fournies par SerpApi (aucun appel API supplémentaire nécessaire)
+        # Photos déjà fournies par SerpApi : on prend quelques candidates de plus
+        # que nécessaire pour compenser celles qui seront filtrées comme cassées.
         images = p.get("images") or []
-        photos = [img.get("thumbnail") for img in images[:2] if img.get("thumbnail")]
+        candidate_photos = [img.get("thumbnail") for img in images[:5] if img.get("thumbnail")]
+        photos = filter_reachable_photos(candidate_photos, max_photos=2)
 
-        hotels.append({"nom": nom, "prix": prix, "note": note, "classe": classe, "photos": photos})
+        hotels.append({
+            "nom": nom, "prix": prix, "note": note, "classe": classe, "photos": photos,
+        })
 
     if not hotels:
-        return None, []
+        return None
 
     hotels.sort(key=lambda h: (h["prix"] is None, h["prix"] or 0))
     hotels = hotels[:limit]
 
-    lignes = [
+    cards = [
         f"Hôtels à {city} — vrais prix Google Hotels "
-        f"(~prix/nuit pour 2 adultes, nuitée indicative du {check_in}) :"
+        f"(~prix/nuit pour 2 adultes, nuitée indicative du {check_in}) :\n"
     ]
-    all_photos = []
     for h in hotels:
-        titre = f"  • {h['nom']}"
-        if h["classe"]:
-            titre += f" ({h['classe']})"
-        lignes.append(titre)
         infos = []
         if h["prix"]:
             infos.append(f"~{h['prix']} €/nuit")
         if h["note"]:
-            infos.append(f"note {h['note']}/5")
-        if infos:
-            lignes.append("    " + " — ".join(infos))
-        all_photos.extend(h.get("photos", []))
+            infos.append(f"⭐ {h['note']}/5")
+        infos_line = " · ".join(infos)
 
-    return "\n".join(lignes), all_photos[:12]
+        cards.append(_build_hotel_card(h["nom"], infos_line=infos_line, subtitle=h["classe"] or "", photos=h["photos"]))
+
+    return "\n".join(cards)
 
 
 def get_hotels(city: str) -> str:
     """
-    Récupère des informations sur les hôtels d'une ville, PHOTOS incluses.
+    Récupère des informations sur les hôtels d'une ville, une carte par hôtel
+    avec ses propres photos juste en dessous (jamais un tas de photos en vrac
+    à la fin).
     Stratégie : SerpApi Google Hotels (vrais prix + photos) → Geoapify (noms + photos Google) →
     Wikivoyage (RAG) → générique.
     """
-    serp_text, serp_photos = None, []
+    serp_text = None
     try:
-        serp_text, serp_photos = get_hotels_serpapi(city)
+        serp_text = get_hotels_serpapi(city)
     except Exception as e:
         print(f"SerpApi Hotels erreur : {e}")
-        serp_text, serp_photos = None, []
+        serp_text = None
 
-    geoapify_text, geoapify_photos = "", []
+    geoapify_text = ""
     geoapify_ok = False
     if not serp_text:
         try:
-            geoapify_text, geoapify_photos = get_hotels_geoapify(city)
+            geoapify_text = get_hotels_geoapify(city)
         except Exception as e:
             print(f"Geoapify indisponible : {e}")
-            geoapify_text, geoapify_photos = "", []
+            geoapify_text = ""
         geoapify_ok = (
             geoapify_text
             and "Aucun hôtel" not in geoapify_text
@@ -302,24 +318,22 @@ def get_hotels(city: str) -> str:
     if serp_text:
         response = serp_text
         if rag_advice:
-            response += f"\n\nConseils quartiers (Wikivoyage) :\n{rag_advice}"
+            response += f"\n\n**Conseils quartiers (Wikivoyage) :**\n{rag_advice}"
         response += (
             "\n\nLes prix varient selon les dates et la disponibilité. "
             "Pour réserver, consultez Booking.com ou Google Hotels."
         )
-        photos_markdown = format_photos_markdown(f"Hôtel à {city}", serp_photos)
-        return append_photos_block(response, photos_markdown)
+        return response
 
     elif geoapify_ok:
         response = geoapify_text
         if rag_advice:
-            response += f"\n\nConseils d'hébergement (Wikivoyage) :\n{rag_advice}"
+            response += f"\n\n**Conseils d'hébergement (Wikivoyage) :**\n{rag_advice}"
         response += (
             "\n\nIMPORTANT : Les prix ne sont pas disponibles via cette source. "
             "Pour voir les tarifs exacts et réserver, consultez Booking.com ou Expedia."
         )
-        photos_markdown = format_photos_markdown(f"Hôtel à {city}", geoapify_photos)
-        return append_photos_block(response, photos_markdown)
+        return response
 
     elif rag_advice:
         return (

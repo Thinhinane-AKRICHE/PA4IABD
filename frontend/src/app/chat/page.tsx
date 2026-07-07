@@ -94,7 +94,10 @@ export default function ChatInterface() {
 
   const markdownComponents = useMemo(() => ({
     h3: ({ node, ...props }: any) => (
-      <h3 className="text-base font-semibold text-[#2D2D2D] mt-4 mb-2 first:mt-0" {...props} />
+      <h3 className="text-lg font-semibold text-[#2D2D2D] mt-5 mb-2 first:mt-0" {...props} />
+    ),
+    strong: ({ node, ...props }: any) => (
+      <strong className="text-[#2D2D2D] font-semibold" {...props} />
     ),
     a: ({ node, ...props }: any) => (
       <a
@@ -108,14 +111,14 @@ export default function ChatInterface() {
       <button
         type="button"
         onClick={() => setLightboxImage({ src: props.src, alt: props.alt || '' })}
-        className="inline-block align-top p-0 m-0 border-0 bg-transparent cursor-zoom-in"
+        className="inline-block align-top p-0 m-0 border-0 bg-transparent cursor-zoom-in group"
         title="Agrandir la photo"
       >
         <img
           {...props}
           alt={props.alt || ''}
           loading="lazy"
-          className="h-24 w-32 object-cover rounded-lg border border-[#E5E5DC] mr-2 mb-2 hover:opacity-90 hover:scale-[1.03] transition-all duration-200"
+          className="h-44 w-64 sm:h-52 sm:w-72 object-cover rounded-xl border border-[#E5E5DC] shadow-sm mr-3 mb-3 group-hover:opacity-90 group-hover:scale-[1.02] transition-all duration-200"
         />
       </button>
     ),
@@ -785,7 +788,7 @@ export default function ChatInterface() {
                           : 'bg-white border border-[#E5E5DC] text-[#2D2D2D]'
                       }`}>
                         {message.sender === 'ai' ? (
-                          <div className="text-sm leading-relaxed break-words prose prose-sm max-w-none prose-p:my-2 prose-li:my-0.5 prose-ul:my-1 prose-ol:my-1 prose-headings:my-2 prose-strong:text-[#2D2D2D] prose-h2:text-base prose-img:my-0">
+                          <div className="text-[15px] leading-relaxed break-words prose prose-base max-w-none prose-p:my-2.5 prose-li:my-1 prose-ul:my-1.5 prose-ol:my-1.5 prose-headings:my-3 prose-strong:text-[#2D2D2D] prose-h2:text-lg prose-img:my-0 [&_img]:flex-wrap">
                             <ReactMarkdown components={markdownComponents}>{withPdfLinks(withHardBreaks(message.text))}</ReactMarkdown>
                           </div>
                         ) : (

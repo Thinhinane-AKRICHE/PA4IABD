@@ -6,14 +6,37 @@ load_dotenv()
 
 GOOGLE_PLACES_API_KEY = os.environ.get("GOOGLE_PLACES_API_KEY")
 
-# Marqueur qui sépare le texte "à lire/résumer" du bloc photos "à afficher tel quel".
-# Le LLM est instruit (system prompt) à ne jamais recopier ce qui suit ce marqueur :
-# le bloc est ajouté automatiquement par le backend après la réponse du LLM.
 PHOTO_MARKER = "\n\n---PHOTOS (affichées automatiquement après la réponse, ne pas recopier)---\n"
 
 
-def _get_photo_url(photo_name: str, max_width: int = 800, timeout: float = 10.0) -> str | None:
-    """Résout le nom interne d'une photo Google Places en URL exploitable, sans exposer la clé API."""
+def is_image_reachable(url: str, timeout: float = 3.5) -> bool:
+    """Vérifie qu'une URL d'image répond bien (évite les vignettes cassées)."""
+    if not url:
+        return False
+    try:
+        resp = requests.head(url, timeout=timeout, allow_redirects=True)
+        ctype = resp.headers.get("Content-Type", "")
+        if resp.status_code == 200 and (ctype.startswith("image/") or ctype == ""):
+            return True
+        if resp.status_code in (403, 405, 400):
+            with requests.get(url, timeout=timeout, stream=True) as resp2:
+                ok = resp2.status_code == 200
+            return ok
+        return False
+    except Exception:
+        return False
+
+
+def filter_reachable_photos(urls: list[str], max_photos: int | None = None) -> list[str]:
+    """Filtre une liste d'URLs pour ne garder que celles réellement accessibles."""
+    valid = [u for u in urls if is_image_reachable(u)]
+    if max_photos is not None:
+        return valid[:max_photos]
+    return valid
+
+
+def _get_photo_url(photo_name: str, max_width: int = 1200, timeout: float = 10.0) -> str | None:
+    """Résout le nom interne d'une photo Google Places en URL exploitable."""
     if not photo_name or not GOOGLE_PLACES_API_KEY:
         return None
 
@@ -32,11 +55,12 @@ def _get_photo_url(photo_name: str, max_width: int = 800, timeout: float = 10.0)
         return None
 
 
-def get_place_photos(query: str, max_photos: int = 4, max_width: int = 800, timeout: float = 10.0) -> list[str]:
+def get_place_photos(query: str, max_photos: int = 4, max_width: int = 1200, timeout: float = 10.0) -> list[str]:
     """
     Récupère des photos RÉELLES (Google Places) pour un lieu en texte libre
-    (ville, hôtel, monument, capitale d'un pays...).
-    Ne renvoie JAMAIS de photos inventées : liste vide si pas de clé API ou pas de résultat.
+    (ville, hôtel, monument, capitale d'un pays...). Résolution augmentée
+    (1200px) pour un affichage plus net en grand format.
+    Ne renvoie que des URLs vérifiées accessibles.
     """
     if not GOOGLE_PLACES_API_KEY or not query:
         return []
@@ -65,31 +89,31 @@ def get_place_photos(query: str, max_photos: int = 4, max_width: int = 800, time
         return []
 
     photos_meta = places[0].get("photos", [])
-    urls = []
-    for photo in photos_meta[:max_photos]:
+    candidate_urls = []
+    for photo in photos_meta[: max_photos + 3]:
         photo_name = photo.get("name")
         if not photo_name:
             continue
         url_photo = _get_photo_url(photo_name, max_width=max_width, timeout=timeout)
         if url_photo:
-            urls.append(url_photo)
-    return urls
+            candidate_urls.append(url_photo)
+
+    return filter_reachable_photos(candidate_urls, max_photos=max_photos)
 
 
 def format_photos_markdown(label: str, photo_urls: list[str]) -> str:
-    """Formate une liste d'URLs de photos en images markdown, prêtes à être injectées telles quelles."""
+    """
+    Formate une liste d'URLs de photos en images markdown, précédées d'une
+    légende en gras pour bien séparer visuellement le bloc photos du texte.
+    """
     if not photo_urls:
         return ""
-    return " ".join(f"![{label}]({url})" for url in photo_urls)
+    heading = f"**📸 Photos — {label}**\n\n"
+    return heading + " ".join(f"![{label}]({url})" for url in photo_urls)
 
 
 def append_photos_block(text: str, photos_markdown: str) -> str:
-    """
-    Ajoute un bloc photos délimité par PHOTO_MARKER à la fin d'un texte de tool.
-    Le marqueur permet à l'agent de séparer le texte (à résumer) des photos
-    (à afficher telles quelles, jamais reformulées par le LLM).
-    Si aucune photo, renvoie le texte inchangé (pas de marqueur ajouté).
-    """
+    """Ajoute un bloc photos délimité par PHOTO_MARKER à la fin d'un texte de tool."""
     if not photos_markdown:
         return text
     return f"{text}{PHOTO_MARKER}{photos_markdown}"

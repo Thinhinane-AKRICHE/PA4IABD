@@ -11,6 +11,8 @@ agent.py — Travel Buddy Agent (amélioré par Sirine)
 + Cache d'agents par fournisseur (un agent créé une seule fois par provider)
 + FALLBACK PDF DÉTERMINISTE : si l'utilisateur demande un PDF mais que le LLM
   "oublie" d'appeler generate_pdf_file, le PDF est généré quand même en Python
++ HÔTELS : cartes par hôtel (nom + prix/note + SES photos), affichage automatique
+  comme pour les restaurants — jamais réécrit par le LLM
 """
 
 import os
@@ -180,7 +182,11 @@ def _parse_month(month):
     return MOIS_FR.get(m)
 
 
-PHOTO_TOOLS = {"get_hotels_info", "get_country_info", "search_destination_info"}
+# get_hotels_info et get_restaurants_info construisent désormais leurs propres
+# cartes (texte + photos) par élément et s'affichent automatiquement tels quels ;
+# seuls search_destination_info et get_country_info utilisent encore le bloc photos
+# global séparé par PHOTO_MARKER.
+PHOTO_TOOLS = {"get_country_info", "search_destination_info"}
 def _extract_photos_block(tool_content: str) -> str | None:
     if tool_content and PHOTO_MARKER in tool_content:
         return tool_content.split(PHOTO_MARKER, 1)[1]
@@ -296,7 +302,6 @@ def get_seasonal_weather_info(city: str, month: str) -> str:
             base += "."
     return base
 
-
 @tool
 def get_country_info(country_name: str) -> str:
     """
@@ -308,7 +313,8 @@ def get_country_info(country_name: str) -> str:
         country_name: Nom du pays (ex: "France", "Maroc", "Japon")
 
     Returns:
-        Informations détaillées sur le pays
+        Informations détaillées sur le pays, avec le drapeau et des photos réelles
+        de la capitale ajoutés automatiquement à la fin (affichage automatique).
     """
     result = fetch_country_info(country_name)
 
@@ -319,7 +325,7 @@ def get_country_info(country_name: str) -> str:
     if result.get("borders"):
         borders_text = f"\nFrontières : {', '.join(result['borders'])}"
 
-    return (
+    text = (
         f"{result['name_fr']} ({result['name_en']}) :\n"
         f"Capitale : {result['capital']}\n"
         f"Continent : {result['continent']} ({result['region']}, {result['subregion']})\n"
@@ -332,19 +338,27 @@ def get_country_info(country_name: str) -> str:
         f"{borders_text}"
     )
 
+    photo_urls = []
+    if result.get("flag_photo"):
+        photo_urls.append(result["flag_photo"])
+    photo_urls.extend(result.get("capital_photos", []))
+
+    photos_markdown = format_photos_markdown(result["name_fr"], photo_urls)
+    return append_photos_block(text, photos_markdown)
 
 @tool
 def get_hotels_info(city: str) -> str:
     """
     Recherche des hôtels RÉELS (avec prix via Google Hotels) et des conseils d'hébergement.
     OBLIGATOIRE pour toute question sur : hôtels, hébergement, où dormir, budget logement.
-    NE JAMAIS inventer de noms d'hôtels ou de prix depuis ta mémoire.
+    NE JAMAIS inventer de noms d'hôtels ou de prix.
 
     Args:
         city: Nom de la ville
 
     Returns:
-        Liste d'hôtels réels (prix Google Hotels) + conseils quartiers (Wikivoyage)
+        Une carte Markdown COMPLÈTE par hôtel (nom, prix, note, SES photos juste en
+        dessous) + conseils quartiers (Wikivoyage). L'ensemble s'affiche automatiquement.
     """
     return get_hotels(city)
 
@@ -553,7 +567,14 @@ Autre exemple :
 
 4. get_hotels_info(city)
    → Hôtels RÉELS avec prix (Google Hotels) + conseils quartiers
-   → NE JAMAIS inventer de noms d'hôtels ou de prix
+   → L'outil renvoie déjà une CARTE COMPLÈTE par hôtel (nom, prix, note, SES photos
+     juste en dessous).
+   → AFFICHAGE AUTOMATIQUE : cette liste complète est ajoutée AUTOMATIQUEMENT après
+     ta réponse par le système. Écris UNIQUEMENT une courte introduction (1 à 2 phrases),
+     personnalisée selon le profil si pertinent (budget, style de voyage). NE reliste PAS
+     les hôtels toi-même, NE répète PAS les noms un par un, NE recopie AUCUN prix, note
+     ou lien photo : tout s'affiche tout seul juste après. NE JAMAIS inventer de noms
+     d'hôtels ou de prix.
 
 5. create_travel_plan(destination, days, interests, budget)
    → Fournit un itinéraire structuré jour par jour, DÉJÀ entièrement rédigé
@@ -640,6 +661,15 @@ d'un mois futur. Pour "à [ville] en [mois]", utilise get_seasonal_weather_info 
 
 ⚠️ RÈGLE PAYS : si la question mentionne un PAYS, tu DOIS appeler get_country_info.
 
+⚠️ RÈGLE HÔTELS — AFFICHAGE AUTOMATIQUE :
+get_hotels_info renvoie déjà, pour chaque hôtel, une carte complète (nom, prix, note,
+et SES photos juste en dessous). Cette liste complète est ajoutée AUTOMATIQUEMENT après
+ta réponse par le système. Tu dois donc écrire UNIQUEMENT une courte introduction
+(1 à 2 phrases), personnalisée selon le profil si pertinent (budget, style de voyage).
+NE reliste PAS les hôtels toi-même, NE répète PAS les noms un par un, NE recopie AUCUN
+prix, note ou lien photo : tout cela s'affiche tout seul juste après. Ne fabrique jamais
+de nom d'hôtel ou de prix.
+
 ⚠️ RÈGLE RESTAURANTS — PRIX, MENU ET PHOTOS :
 get_restaurants_info peut renvoyer, pour chaque adresse : une fourchette de prix, une note
 Google, un téléphone, un site, un lien MENU, un lien Google Maps et plusieurs liens PHOTO.
@@ -695,6 +725,14 @@ Si la question mentionne PLUSIEURS éléments, appelle TOUS les outils nécessai
 les résultats dans UNE SEULE réponse. Ne réponds jamais partiellement quand tu peux tout couvrir.
 Exemple : "météo, hôtels ET itinéraire pour Tokyo" → appelle get_seasonal_weather_info (ou
 get_weather_info) ET get_hotels_info ET create_travel_plan, puis combine.
+
+⚠️ RÈGLE PHOTOS DE VILLE — OBLIGATOIRE :
+Dès que la conversation porte sur un SÉJOUR, un VOYAGE ou une VISITE dans une ville
+précise (ex: "séjour à Barcelone", "3 jours à Rome", "je pars à Tokyo"), tu DOIS
+TOUJOURS appeler search_destination_info pour cette ville EN PLUS des autres outils
+(météo, hôtels, itinéraire...), même si la question ne porte pas explicitement sur
+"que voir/que faire". C'est ce qui permet d'ancrer la présentation avec des photos
+réelles de la ville. N'omets JAMAIS cet appel pour une demande de séjour.
 
 ═══ RECOMMANDATION DE DESTINATION ═══
 Quand on te demande de recommander une destination (sans en préciser une), tu DOIS proposer
@@ -888,8 +926,10 @@ Utilise ces informations systématiquement pour :
         inputs = {"messages": [system_message, ("user", message)]}
 
         response_text = ""
+        hotels_block = None
         restaurants_block = None
         pdf_file_block = None
+        photos_blocks = []
         tools_used = []
 
         try:
@@ -897,15 +937,20 @@ Utilise ces informations systématiquement pour :
                 message_obj = chunk["messages"][-1]
                 is_tool_msg = type(message_obj).__name__ == "ToolMessage"
 
-                # Capture la sortie brute du tool restaurants (cartes déterministes)
+                if is_tool_msg and getattr(message_obj, "name", "") == "get_hotels_info":
+                    hotels_block = message_obj.content
+
                 if is_tool_msg and getattr(message_obj, "name", "") == "get_restaurants_info":
                     restaurants_block = message_obj.content
 
-                # Capture la sortie du tool PDF pour garantir que le chemin est visible
                 if is_tool_msg and getattr(message_obj, "name", "") == "generate_pdf_file":
                     pdf_file_block = message_obj.content
 
-                # Le texte final = dernier message NON-tool ayant du contenu (l'IA)
+                if is_tool_msg and getattr(message_obj, "name", "") in PHOTO_TOOLS:
+                    photos_part = _extract_photos_block(message_obj.content)
+                    if photos_part:
+                        photos_blocks.append(photos_part)
+
                 if not is_tool_msg and hasattr(message_obj, "content") and message_obj.content:
                     response_text = message_obj.content
 
@@ -913,16 +958,21 @@ Utilise ces informations systématiquement pour :
                     for tool_call in message_obj.tool_calls:
                         tools_used.append(tool_call.get("name", "unknown"))
 
-            # On ajoute les cartes restaurants telles quelles (jamais abrégées par le LLM)
             final_text = response_text or "Désolé, je n'ai pas pu générer de réponse."
-            if restaurants_block:
+
+            # Hôtels et restaurants sont déjà des cartes complètes (texte + photos
+            # intégrées par élément) : on les ajoute tels quels, jamais réécrits.
+            if hotels_block:
+                final_text = f"{response_text}\n\n{hotels_block}" if response_text else hotels_block
+            elif restaurants_block:
                 final_text = f"{response_text}\n\n{restaurants_block}" if response_text else restaurants_block
+
+            if photos_blocks:
+                final_text = f"{final_text}\n\n" + "\n\n".join(photos_blocks)
 
             if pdf_file_block and pdf_file_block not in final_text:
                 final_text = f"{final_text}\n\n{pdf_file_block}"
 
-            # FALLBACK DÉTERMINISTE : le PDF n'a jamais été généré par le LLM alors
-            # que l'utilisateur en a demandé un → on le génère nous-mêmes en Python.
             forced_pdf_line = self._ensure_pdf_generated(message, tools_used, final_text)
             if forced_pdf_line:
                 final_text = f"{final_text}\n\n{forced_pdf_line}"
@@ -940,7 +990,6 @@ Utilise ces informations systématiquement pour :
         except Exception as e:
             print(f"Erreur agent : {e}")
             raise RuntimeError(f"Erreur lors de l'exécution de l'agent: {str(e)}")
-
     # ──────────────────────────────────────────────
     #  Chat STREAMING (réponse token par token)
     # ──────────────────────────────────────────────
@@ -985,26 +1034,35 @@ Utilise ces informations systématiquement pour :
         inputs = {"messages": [system_message, ("user", message)]}
 
         tools_used = []
+        hotels_block = None
         restaurants_block = None
         pdf_file_block = None
-        accumulated_text = ""  # utilisé comme contenu de secours pour le fallback PDF
+        photos_blocks = []
+        accumulated_text = ""
 
         try:
             for chunk, meta in executor.stream(
                 inputs, config, stream_mode="messages"
             ):
-                # Capture la sortie brute du tool restaurants (sera ajoutée à la fin)
+                if type(chunk).__name__ == "ToolMessage" and getattr(chunk, "name", "") == "get_hotels_info":
+                    hotels_block = chunk.content
+                    continue
+
                 if type(chunk).__name__ == "ToolMessage" and getattr(chunk, "name", "") == "get_restaurants_info":
                     restaurants_block = chunk.content
                     continue
 
-                # Capture la sortie du tool PDF (sera ajoutée à la fin si nécessaire)
                 if type(chunk).__name__ == "ToolMessage" and getattr(chunk, "name", "") == "generate_pdf_file":
                     pdf_file_block = chunk.content
                     continue
 
+                if type(chunk).__name__ == "ToolMessage" and getattr(chunk, "name", "") in PHOTO_TOOLS:
+                    photos_part = _extract_photos_block(chunk.content)
+                    if photos_part:
+                        photos_blocks.append(photos_part)
+                    continue
+
                 if isinstance(chunk, AIMessageChunk):
-                    # Récupère le nom des outils appelés (morceaux d'appel d'outil)
                     for tcc in (chunk.tool_call_chunks or []):
                         nm = tcc.get("name")
                         if nm and nm not in tools_used:
@@ -1012,7 +1070,6 @@ Utilise ces informations systématiquement pour :
 
                     content = chunk.content
                     if content:
-                        # Le contenu est une chaîne (OpenAI) ; parfois une liste de morceaux
                         if isinstance(content, list):
                             content = "".join(
                                 part.get("text", "") if isinstance(part, dict) else str(part)
@@ -1021,21 +1078,26 @@ Utilise ces informations systématiquement pour :
                         if content:
                             accumulated_text += content
                             yield {"type": "token", "content": content}
-                # On ne diffuse PAS le contenu brut des outils (ToolMessage)
 
-            # Les cartes restaurants sont ajoutées telles quelles, après l'intro du LLM
+            # Hôtels et restaurants sont déjà des cartes complètes (texte + photos
+            # intégrées par élément) : on les envoie tels quels, jamais réécrits.
+            if hotels_block:
+                accumulated_text += "\n\n" + hotels_block
+                yield {"type": "token", "content": "\n\n" + hotels_block}
+
             if restaurants_block:
                 accumulated_text += "\n\n" + restaurants_block
                 yield {"type": "token", "content": "\n\n" + restaurants_block}
 
-            # Le chemin du PDF est ajouté pour être sûr qu'il apparaît côté frontend
+            if photos_blocks:
+                combined_photos = "\n\n".join(photos_blocks)
+                accumulated_text += "\n\n" + combined_photos
+                yield {"type": "token", "content": "\n\n" + combined_photos}
+
             if pdf_file_block:
                 accumulated_text += "\n\n" + pdf_file_block
                 yield {"type": "token", "content": "\n\n" + pdf_file_block}
 
-            # FALLBACK DÉTERMINISTE : le PDF n'a jamais été généré par le LLM alors
-            # que l'utilisateur en a demandé un → on le génère nous-mêmes en Python
-            # et on l'ajoute comme dernier token avant "done".
             forced_pdf_line = self._ensure_pdf_generated(message, tools_used, accumulated_text)
             if forced_pdf_line:
                 yield {"type": "token", "content": "\n\n" + forced_pdf_line}
