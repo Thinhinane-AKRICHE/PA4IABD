@@ -5,6 +5,12 @@ from pydantic import BaseModel, Field
 from typing import Optional, List
 
 
+class LocationIn(BaseModel):
+    """Position GPS partagée par le navigateur de l'utilisateur."""
+    lat: float = Field(..., description="Latitude")
+    lon: float = Field(..., description="Longitude")
+
+
 class ChatRequest(BaseModel):
     """
     Requête pour envoyer un message à l'agent.
@@ -13,6 +19,7 @@ class ChatRequest(BaseModel):
     message: str = Field(..., description="Message de l'utilisateur")
     thread_id: Optional[str] = Field(None, description="ID de la conversation (optionnel)")
     provider: Optional[str] = Field(None, description="Fournisseur de modèle: openai, mistral ou huggingface (optionnel, défaut openai)")
+    location: Optional[LocationIn] = Field(None, description="Position GPS de l'utilisateur (optionnel, partagée depuis le navigateur)")
 
     model_config = {
         "json_schema_extra": {
@@ -20,7 +27,8 @@ class ChatRequest(BaseModel):
                 {
                     "message": "Je cherche un hôtel à Paris",
                     "thread_id": None,
-                    "provider": "openai"
+                    "provider": "openai",
+                    "location": None
                 }
             ]
         }

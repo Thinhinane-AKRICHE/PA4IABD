@@ -3,21 +3,23 @@ import requests
 from datetime import date, timedelta
 from dotenv import load_dotenv
 from tools.rag import search_rag
+from tools.photos import get_place_photos, format_photos_markdown, append_photos_block
 
 load_dotenv()
 
 GEOAPIFY_API_KEY = os.environ["GEOAPIFY_API_KEY"]
+GOOGLE_PLACES_API_KEY = os.environ.get("GOOGLE_PLACES_API_KEY")
 SERPAPI_API_KEY = os.environ.get("SERPAPI_API_KEY", "")
 SERPAPI_URL = "https://serpapi.com/search"
 
 
 def geocode_city(city: str):
-    """Géolocalise une ville via Geoapify."""
+    """Géolocalise un lieu via Geoapify (ville, arrondissement, quartier, adresse)."""
     url = "https://api.geoapify.com/v1/geocode/search"
     params = {
         "text": city,
-        "type": "city",
         "limit": 1,
+        "lang": "fr",
         "apiKey": GEOAPIFY_API_KEY,
     }
 
@@ -28,18 +30,72 @@ def geocode_city(city: str):
 
         features = data.get("features", [])
         if not features:
-            print(f"Ville '{city}' introuvable (geocoding)")
+            print(f"Lieu '{city}' introuvable (geocoding)")
             return None
 
         props = features[0]["properties"]
         lat = props["lat"]
         lon = props["lon"]
-        print(f"{city} → lat={lat}, lon={lon}")
+        print(f"{city} → lat={lat}, lon={lon} ({props.get('formatted', '')})")
         return (lat, lon)
 
     except Exception as e:
         print(f"Erreur geocoding : {type(e).__name__}: {e}")
         return None
+
+
+def geocode_google(query: str, timeout: float = 10.0):
+    """
+    Géocodage via Google Places Text Search : accepte tel quel n'importe quel
+    libellé (ville, rue, adresse, arrondissement « Paris 12 », hôtel, point
+    d'intérêt, formulation conversationnelle « près de la gare de Lyon »…).
+    """
+    if not GOOGLE_PLACES_API_KEY or not query:
+        return None
+
+    url = "https://places.googleapis.com/v1/places:searchText"
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": GOOGLE_PLACES_API_KEY,
+        "X-Goog-FieldMask": "places.location",
+    }
+    body = {
+        "textQuery": query,
+        "maxResultCount": 1,
+        "languageCode": "fr",
+    }
+
+    try:
+        response = requests.post(url, headers=headers, json=body, timeout=timeout)
+        response.raise_for_status()
+        places = response.json().get("places", [])
+        if not places:
+            return None
+        loc = places[0].get("location", {})
+        lat, lon = loc.get("latitude"), loc.get("longitude")
+        if lat is None or lon is None:
+            return None
+        return (lat, lon)
+    except Exception as e:
+        print(f"Géocodage Google indisponible pour '{query}' : {type(e).__name__}: {e}")
+        return None
+
+
+def geocode_location(query: str):
+    """
+    Géocode n'importe quel lieu (source unique partagée entre les outils).
+    La requête est passée brute : Google Places Text Search interprète lui-même
+    le libellé. Geoapify en secours.
+    """
+    q = (query or "").strip()
+    if not q:
+        return None
+
+    coords = geocode_google(q)
+    if coords is not None:
+        return coords
+
+    return geocode_city(q)
 
 
 def search_hotels(lat: float, lon: float, limit: int = 10, radius: int = 15000):
@@ -63,7 +119,6 @@ def search_hotels(lat: float, lon: float, limit: int = 10, radius: int = 15000):
             nom = props.get("name", "Hôtel sans nom")
             adresse = props.get("formatted", "Adresse non disponible")
 
-            # Ignorer les résultats sans nom
             if nom == "Hôtel sans nom":
                 continue
 
@@ -82,38 +137,51 @@ def search_hotels(lat: float, lon: float, limit: int = 10, radius: int = 15000):
         return []
 
 
-def get_hotels_geoapify(city: str) -> str:
-    """Récupère les hôtels via Geoapify avec fallback progressif."""
-    coords = geocode_city(city)
+def get_hotels_geoapify(city: str):
+    """
+    Récupère les hôtels via Geoapify avec fallback progressif.
+    Renvoie (texte, liste_de_photos).
+    Les photos sont récupérées via Google Places (limité aux 5 premiers hôtels
+    pour éviter un nombre d'appels API trop élevé).
+    """
+    coords = geocode_location(city)
     if coords is None:
-        return f"Impossible de localiser '{city}'."
+        return f"Impossible de localiser '{city}'.", []
 
     lat, lon = coords
 
-    # Essayer avec un rayon croissant
+    hotels = []
     for radius in [5000, 10000, 20000]:
         hotels = search_hotels(lat, lon, radius=radius)
         if hotels:
             break
 
     if not hotels:
-        return f"Aucun hôtel trouvé pour '{city}' via Geoapify."
+        return f"Aucun hôtel trouvé pour '{city}' via Geoapify.", []
 
     lignes = [f"Hôtels à {city} (via Geoapify) :"]
-    for h in hotels[:10]:
+    all_photos = []
+    for idx, h in enumerate(hotels[:10]):
         lignes.append(f"  • {h['nom']}")
         lignes.append(f"    {h['adresse']}")
+        if idx < 5:
+            try:
+                photos = get_place_photos(f"{h['nom']} {city}", max_photos=2)
+            except Exception as e:
+                print(f"Photos hôtel indisponibles pour '{h['nom']}' : {e}")
+                photos = []
+            all_photos.extend(photos)
 
-    return "\n".join(lignes)
+    return "\n".join(lignes), all_photos
 
 
 def get_hotels_serpapi(city: str, check_in: str = "", check_out: str = "", limit: int = 6):
     """
-    Récupère de VRAIS hôtels avec PRIX via SerpApi Google Hotels.
-    Retourne une chaîne formatée, ou None si indisponible (pas de clé / pas de résultat).
+    Récupère de VRAIS hôtels avec PRIX ET PHOTOS via SerpApi Google Hotels.
+    Renvoie (texte, liste_de_photos), ou (None, []) si indisponible.
     """
     if not SERPAPI_API_KEY:
-        return None
+        return None, []
 
     if not check_in:
         check_in = (date.today() + timedelta(days=30)).isoformat()
@@ -137,10 +205,10 @@ def get_hotels_serpapi(city: str, check_in: str = "", check_out: str = "", limit
         data = response.json()
     except Exception as e:
         print(f"SerpApi Hotels indisponible : {type(e).__name__}: {e}")
-        return None
+        return None, []
 
     if not isinstance(data, dict) or data.get("error"):
-        return None
+        return None, []
 
     props = data.get("properties") or []
     hotels = []
@@ -153,12 +221,16 @@ def get_hotels_serpapi(city: str, check_in: str = "", check_out: str = "", limit
         classe = p.get("hotel_class")
         if not classe and p.get("extracted_hotel_class"):
             classe = f"{p.get('extracted_hotel_class')} étoiles"
-        hotels.append({"nom": nom, "prix": prix, "note": note, "classe": classe})
+
+        # Photos déjà fournies par SerpApi (aucun appel API supplémentaire nécessaire)
+        images = p.get("images") or []
+        photos = [img.get("thumbnail") for img in images[:2] if img.get("thumbnail")]
+
+        hotels.append({"nom": nom, "prix": prix, "note": note, "classe": classe, "photos": photos})
 
     if not hotels:
-        return None
+        return None, []
 
-    # Les moins chers d'abord (ceux sans prix à la fin)
     hotels.sort(key=lambda h: (h["prix"] is None, h["prix"] or 0))
     hotels = hotels[:limit]
 
@@ -166,6 +238,7 @@ def get_hotels_serpapi(city: str, check_in: str = "", check_out: str = "", limit
         f"Hôtels à {city} — vrais prix Google Hotels "
         f"(~prix/nuit pour 2 adultes, nuitée indicative du {check_in}) :"
     ]
+    all_photos = []
     for h in hotels:
         titre = f"  • {h['nom']}"
         if h["classe"]:
@@ -178,45 +251,44 @@ def get_hotels_serpapi(city: str, check_in: str = "", check_out: str = "", limit
             infos.append(f"note {h['note']}/5")
         if infos:
             lignes.append("    " + " — ".join(infos))
+        all_photos.extend(h.get("photos", []))
 
-    return "\n".join(lignes)
+    return "\n".join(lignes), all_photos[:12]
 
 
 def get_hotels(city: str) -> str:
     """
-    Récupère des informations sur les hôtels d'une ville.
-    Stratégie : SerpApi Google Hotels (vrais prix) → Geoapify (noms) → Wikivoyage (RAG) → générique
+    Récupère des informations sur les hôtels d'une ville, PHOTOS incluses.
+    Stratégie : SerpApi Google Hotels (vrais prix + photos) → Geoapify (noms + photos Google) →
+    Wikivoyage (RAG) → générique.
     """
-    # 1) SerpApi Google Hotels (vrais prix)
-    serp_result = None
+    serp_text, serp_photos = None, []
     try:
-        serp_result = get_hotels_serpapi(city)
+        serp_text, serp_photos = get_hotels_serpapi(city)
     except Exception as e:
         print(f"SerpApi Hotels erreur : {e}")
-        serp_result = None
+        serp_text, serp_photos = None, []
 
-    # 2) Geoapify (noms) — utilisé seulement si SerpApi n'a rien donné
-    geoapify_result = ""
+    geoapify_text, geoapify_photos = "", []
     geoapify_ok = False
-    if not serp_result:
+    if not serp_text:
         try:
-            geoapify_result = get_hotels_geoapify(city)
+            geoapify_text, geoapify_photos = get_hotels_geoapify(city)
         except Exception as e:
             print(f"Geoapify indisponible : {e}")
-            geoapify_result = ""
+            geoapify_text, geoapify_photos = "", []
         geoapify_ok = (
-            geoapify_result
-            and "Aucun hôtel" not in geoapify_result
-            and "Impossible" not in geoapify_result
+            geoapify_text
+            and "Aucun hôtel" not in geoapify_text
+            and "Impossible" not in geoapify_text
         )
 
-    # 3) Conseils quartiers (Wikivoyage / RAG) — toujours tenté
     rag_advice = ""
     try:
         rag_result = search_rag(city, "hôtels se loger hébergement budget quartiers")
 
         if isinstance(rag_result, dict) and "documents" in rag_result:
-            docs = rag_result["documents"][0][:3]  # Top 3 chunks
+            docs = rag_result["documents"][0][:3]
             rag_advice = "\n\n".join(docs)[:1000]
         elif isinstance(rag_result, list):
             rag_advice = "\n\n".join(rag_result[:3])[:1000]
@@ -227,26 +299,27 @@ def get_hotels(city: str) -> str:
         print(f"RAG indisponible : {e}")
         rag_advice = ""
 
-    # ── Composition de la réponse ──
-    if serp_result:
-        response = serp_result
+    if serp_text:
+        response = serp_text
         if rag_advice:
             response += f"\n\nConseils quartiers (Wikivoyage) :\n{rag_advice}"
         response += (
             "\n\nLes prix varient selon les dates et la disponibilité. "
             "Pour réserver, consultez Booking.com ou Google Hotels."
         )
-        return response
+        photos_markdown = format_photos_markdown(f"Hôtel à {city}", serp_photos)
+        return append_photos_block(response, photos_markdown)
 
     elif geoapify_ok:
-        response = geoapify_result
+        response = geoapify_text
         if rag_advice:
             response += f"\n\nConseils d'hébergement (Wikivoyage) :\n{rag_advice}"
         response += (
             "\n\nIMPORTANT : Les prix ne sont pas disponibles via cette source. "
             "Pour voir les tarifs exacts et réserver, consultez Booking.com ou Expedia."
         )
-        return response
+        photos_markdown = format_photos_markdown(f"Hôtel à {city}", geoapify_photos)
+        return append_photos_block(response, photos_markdown)
 
     elif rag_advice:
         return (
@@ -260,3 +333,34 @@ def get_hotels(city: str) -> str:
             f"Désolé, je n'ai pas pu récupérer d'informations d'hébergement pour {city} actuellement. "
             "Je te conseille de consulter Booking.com, Expedia ou l'office de tourisme local."
         )
+
+
+def reverse_geocode_label(lat: float, lon: float, timeout: float = 8.0) -> str | None:
+    """
+    Convertit des coordonnées GPS en libellé exploitable par les tools
+    ('quartier, ville' si possible, sinon 'ville'). Renvoie None si échec.
+    Utilise Geoapify /v1/geocode/reverse.
+    """
+    url = "https://api.geoapify.com/v1/geocode/reverse"
+    params = {
+        "lat": lat,
+        "lon": lon,
+        "type": "city",
+        "lang": "fr",
+        "apiKey": GEOAPIFY_API_KEY,
+    }
+    try:
+        r = requests.get(url, params=params, timeout=timeout)
+        r.raise_for_status()
+        feats = r.json().get("features", [])
+        if not feats:
+            return None
+        p = feats[0]["properties"]
+        district = p.get("district") or p.get("suburb") or p.get("neighbourhood")
+        city = p.get("city") or p.get("town") or p.get("county")
+        if district and city:
+            return f"{district}, {city}"
+        return district or city or p.get("formatted")
+    except Exception as e:
+        print(f"Reverse géocodage indisponible : {type(e).__name__}: {e}")
+        return None

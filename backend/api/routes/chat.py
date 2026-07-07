@@ -1,6 +1,7 @@
 """
 Routes pour le chat avec l'agent IA
 """
+import re
 import json
 import asyncio
 import threading
@@ -11,8 +12,46 @@ from psycopg.types.json import Json
 from models.chat import ChatRequest, ChatResponse, NewConversationResponse
 from api.dependencies import get_agent, get_db_connection
 from api.routes.auth import get_current_user
+from tools.hotels import reverse_geocode_label
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
+
+
+# Formulations de proximité (avec ET sans accents) remplacées par le lieu réel
+# quand une position est partagée. On inclut les variantes sans accent car les
+# utilisateurs tapent souvent « a proximite », « pres de moi ».
+LOCATION_PATTERNS = re.compile(
+    r"(près de moi|pres de moi|autour de moi|à proximité|a proximite|à proximite|a proximité|"
+    r"près d'ici|pres d'ici|ma position|near me|nearby|around me|close to me|"
+    r"dans le coin|par ici)",
+    re.IGNORECASE,
+)
+
+
+def _apply_user_location(message: str, location) -> str:
+    """
+    Si une position GPS est fournie ET que le message contient une formulation
+    de proximité ('près de moi', 'a proximité'...), on reverse-géocode la position
+    en libellé ('Nation, Paris 12') et on REMPLACE la formulation par 'à <lieu>'.
+
+    Si le message ne contient PAS de formulation de proximité (ex: 'un resto à Rome'),
+    on ne touche à rien : l'utilisateur a nommé un lieu explicite, on ne l'écrase pas
+    avec sa position.
+    """
+    if location is None:
+        return message
+
+    # Pas de formulation de proximité → on laisse le message tel quel
+    if not LOCATION_PATTERNS.search(message):
+        return message
+
+    label = reverse_geocode_label(location.lat, location.lon)
+    print(f"[GEO] location=({location.lat},{location.lon}) label={label!r}")
+
+    if not label:
+        return message
+
+    return LOCATION_PATTERNS.sub(f"à {label}", message)
 
 
 def _save_conversation_turn(user_id, thread_id, user_message, ai_response, tools_used):
@@ -23,8 +62,6 @@ def _save_conversation_turn(user_id, thread_id, user_message, ai_response, tools
     try:
         with get_db_connection() as conn:
             with conn.cursor() as cur:
-                # Crée la conversation si elle n'existe pas (titre = 1er message),
-                # sinon met juste à jour la date de dernière activité.
                 cur.execute(
                     """
                     INSERT INTO conversations (user_id, thread_id, titre)
@@ -33,7 +70,6 @@ def _save_conversation_turn(user_id, thread_id, user_message, ai_response, tools
                     """,
                     (user_id, thread_id, user_message[:60]),
                 )
-                # Message utilisateur
                 cur.execute(
                     """
                     INSERT INTO conversation_messages (thread_id, role, content, tools_used)
@@ -41,7 +77,6 @@ def _save_conversation_turn(user_id, thread_id, user_message, ai_response, tools
                     """,
                     (thread_id, user_message),
                 )
-                # Réponse de l'IA
                 cur.execute(
                     """
                     INSERT INTO conversation_messages (thread_id, role, content, tools_used)
@@ -56,7 +91,7 @@ def _save_conversation_turn(user_id, thread_id, user_message, ai_response, tools
 @router.post("/", response_model=ChatResponse)
 async def chat(
     request: ChatRequest,
-    current_user: dict = Depends(get_current_user),  # 🔒 JWT validation
+    current_user: dict = Depends(get_current_user),
     agent=Depends(get_agent),
 ):
     """
@@ -66,17 +101,19 @@ async def chat(
     try:
         user_id = current_user["user_id"]
 
+        user_message = _apply_user_location(request.message, request.location)
+
         result = agent.chat(
-            message=request.message,
+            message=user_message,
             user_id=user_id,
             thread_id=request.thread_id,
-            provider=request.provider,  # ← choix du modèle (openai par défaut)
+            provider=request.provider,
         )
 
         _save_conversation_turn(
             user_id=user_id,
             thread_id=result["thread_id"],
-            user_message=request.message,
+            user_message=user_message,
             ai_response=result["response"],
             tools_used=result.get("tools_used", []),
         )
@@ -99,38 +136,28 @@ async def chat(
 @router.post("/stream")
 async def chat_stream(
     request: ChatRequest,
-    current_user: dict = Depends(get_current_user),  # 🔒 JWT validation
+    current_user: dict = Depends(get_current_user),
     agent=Depends(get_agent),
 ):
     """
     Endpoint STREAMING (SSE) : renvoie la réponse token par token, SANS buffering.
-
-    L'agent (synchrone, avec PostgresSaver) tourne dans un thread séparé et "pousse"
-    chaque événement dans une file asyncio. Le générateur ASYNC lit la file et émet
-    immédiatement chaque morceau → le navigateur reçoit les tokens au fur et à mesure.
-
-    Format des lignes SSE : `data: {json}\\n\\n`, avec un champ "type" :
-      - "token" : {"type":"token","content":"..."}
-      - "done"  : {"type":"done","thread_id":...,"tools_used":[...]}
-      - "error" : {"type":"error","detail":"..."}
     """
     user_id = current_user["user_id"]
-    user_message = request.message
+    user_message = _apply_user_location(request.message, request.location)
     incoming_thread = request.thread_id
-    incoming_provider = request.provider  # ← choix du modèle (openai par défaut)
+    incoming_provider = request.provider
 
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
     state = {"full_text": "", "thread_id": incoming_thread, "tools_used": []}
 
-    # ── Thread producteur : exécute l'agent synchrone et pousse les événements ──
     def producer():
         try:
             for ev in agent.chat_stream(
                 message=user_message,
                 user_id=user_id,
                 thread_id=incoming_thread,
-                provider=incoming_provider,  # ← on transmet le choix à l'agent
+                provider=incoming_provider,
             ):
                 etype = ev.get("type")
                 if etype == "token":
@@ -138,7 +165,6 @@ async def chat_stream(
                 elif etype == "done":
                     state["thread_id"] = ev.get("thread_id", state["thread_id"])
                     state["tools_used"] = ev.get("tools_used", [])
-                # Pousser l'événement vers la file (thread-safe via la boucle)
                 loop.call_soon_threadsafe(queue.put_nowait, ev)
         except Exception as e:
             print(f"❌ Erreur producteur /chat/stream: {e}")
@@ -146,16 +172,14 @@ async def chat_stream(
                 queue.put_nowait, {"type": "error", "detail": str(e)}
             )
         finally:
-            # Sentinelle de fin
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
     threading.Thread(target=producer, daemon=True).start()
 
-    # ── Générateur ASYNC : lit la file et émet le SSE immédiatement ──
     async def event_generator():
         while True:
             ev = await queue.get()
-            if ev is None:  # fin
+            if ev is None:
                 break
 
             etype = ev.get("type")
@@ -176,7 +200,6 @@ async def chat_stream(
                     ensure_ascii=False,
                 ) + "\n\n"
 
-        # Sauvegarde de l'historique APRÈS le streaming (dans un thread → ne bloque pas)
         if state["thread_id"] and state["full_text"]:
             try:
                 await asyncio.to_thread(
@@ -203,15 +226,9 @@ async def chat_stream(
 
 @router.post("/new", response_model=NewConversationResponse)
 async def new_conversation(current_user: dict = Depends(get_current_user)):
-    """
-    Crée une nouvelle conversation (génère un thread_id unique).
-    La conversation n'apparaît dans l'historique qu'au premier message.
-    """
     import uuid
-
     user_id = current_user["user_id"]
     thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
-
     return NewConversationResponse(
         thread_id=thread_id,
         message="Nouvelle conversation créée",
@@ -220,9 +237,6 @@ async def new_conversation(current_user: dict = Depends(get_current_user)):
 
 @router.get("/conversations")
 async def list_conversations(current_user: dict = Depends(get_current_user)):
-    """
-    Liste les conversations de l'utilisateur connecté, de la plus récente à la plus ancienne.
-    """
     user_id = current_user["user_id"]
     try:
         with get_db_connection() as conn:
@@ -257,10 +271,6 @@ async def get_conversation_history(
     thread_id: str,
     current_user: dict = Depends(get_current_user),
 ):
-    """
-    Récupère les messages d'une conversation.
-    Vérifie que la conversation appartient bien à l'utilisateur connecté.
-    """
     user_id = current_user["user_id"]
 
     if not thread_id.startswith(f"user-{user_id}-"):
@@ -305,10 +315,6 @@ async def delete_conversation(
     thread_id: str,
     current_user: dict = Depends(get_current_user),
 ):
-    """
-    Supprime une conversation et tous ses messages.
-    Vérifie que la conversation appartient bien à l'utilisateur connecté.
-    """
     user_id = current_user["user_id"]
 
     if not thread_id.startswith(f"user-{user_id}-"):

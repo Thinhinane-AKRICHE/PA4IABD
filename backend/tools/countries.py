@@ -1,6 +1,7 @@
 import requests
 from typing import Dict, Any, List, Optional
 
+from tools.photos import get_place_photos
 
 _COUNTRIES_CACHE: Dict[str, Dict[str, Any]] = {}
 
@@ -24,7 +25,6 @@ def _fetch_country(country_name: str) -> Optional[list]:
     2) /translation → noms traduits, dont le FRANÇAIS (ex: "Brésil", "Japon", "Égypte")
     Retourne la liste JSON des résultats, ou None si rien trouvé.
     """
-    # 1) Recherche par nom (anglais / natif)
     try:
         r = requests.get(
             f"https://restcountries.com/v3.1/name/{country_name}",
@@ -34,9 +34,8 @@ def _fetch_country(country_name: str) -> Optional[list]:
         if r.status_code == 200 and r.json():
             return r.json()
     except requests.RequestException:
-        pass  # on tente quand même le repli traduction
+        pass
 
-    # 2) Repli par traduction (noms français, etc.)
     try:
         r2 = requests.get(
             f"https://restcountries.com/v3.1/translation/{country_name}",
@@ -67,9 +66,10 @@ def get_country_info(country_name: str) -> Dict[str, Any]:
         name_fr = country.get("translations", {}).get("fra", {}).get("common", "")
         if not name_fr:
             name_fr = country.get("name", {}).get("common", clean_name)
+        name_en = country.get("name", {}).get("common", "")
 
-        capital = country.get("capital", [])
-        capital = capital[0] if capital else "Non renseignée"
+        capital_list = country.get("capital", [])
+        capital = capital_list[0] if capital_list else "Non renseignée"
 
         continents = country.get("continents", [])
         continent = continents[0] if continents else "Non renseigné"
@@ -88,9 +88,22 @@ def get_country_info(country_name: str) -> Dict[str, Any]:
         timezones = country.get("timezones", [])
         timezone = ", ".join(timezones[:3]) if timezones else "Non renseigné"
 
+        # Drapeau officiel (donnée réelle RestCountries, aucun appel supplémentaire)
+        flags = country.get("flags", {})
+        flag_photo = flags.get("png") or flags.get("svg") or ""
+
+        # Photos réelles de la capitale via Google Places (best-effort, jamais bloquant)
+        capital_photos: List[str] = []
+        if capital and capital != "Non renseignée":
+            try:
+                capital_photos = get_place_photos(f"{capital} {name_en}", max_photos=3)
+            except Exception as e:
+                print(f"Photos capitale indisponibles pour '{capital}' : {e}")
+                capital_photos = []
+
         result = {
             "name_fr": name_fr,
-            "name_en": country.get("name", {}).get("common", ""),
+            "name_en": name_en,
             "capital": capital,
             "continent": continent,
             "region": country.get("region", ""),
@@ -100,6 +113,8 @@ def get_country_info(country_name: str) -> Dict[str, Any]:
             "timezone": timezone,
             "population": country.get("population", 0),
             "flag": country.get("flag", ""),
+            "flag_photo": flag_photo,
+            "capital_photos": capital_photos,
             "country_code": country.get("cca3", ""),
             "area_km2": country.get("area", 0),
             "borders": country.get("borders", []),
@@ -118,10 +133,7 @@ def get_country_info(country_name: str) -> Dict[str, Any]:
 
 
 def search_country_by_city(city: str) -> Optional[str]:
-    """
-    (Non utilisée par l'agent.) Stub sûr : RestCountries ne permet pas de
-    retrouver un pays à partir d'une ville. Conservé pour compatibilité d'import.
-    """
+    """(Non utilisée par l'agent.) Stub sûr, conservé pour compatibilité d'import."""
     return None
 
 

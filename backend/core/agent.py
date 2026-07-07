@@ -2,13 +2,15 @@
 agent.py — Travel Buddy Agent (amélioré par Sirine)
 + Distinction météo actuelle / météo saisonnière (données réelles)
 + Désambiguïsation déterministe des villes ambiguës (avant le LLM)
-+ Tool restaurants & cafés (Geoapify)
++ Tool restaurants & cafés (Geoapify + Google Places : prix, note, menu, photos)
 + Tool vol : vrais prix Google Flights (SerpApi), avec gestion du mois
 + Tool budget total (vol réel + hôtel réel + vie estimée, total calculé en Python)
 + STREAMING : chat_stream() génère la réponse token par token
 + Anti-doublon itinéraire : create_travel_plan recopié tel quel, jamais régénéré
 + Choix du fournisseur de modèle via l'usine get_llm (OpenAI / Mistral / HuggingFace)
 + Cache d'agents par fournisseur (un agent créé une seule fois par provider)
++ FALLBACK PDF DÉTERMINISTE : si l'utilisateur demande un PDF mais que le LLM
+  "oublie" d'appeler generate_pdf_file, le PDF est généré quand même en Python
 """
 
 import os
@@ -36,6 +38,8 @@ from tools.restaurants import get_restaurants
 from tools.flights import get_flights
 from tools.budget import estimate_budget
 from tools.itinerary import generate_itinerary
+from tools.pdf_generator import generate_pdf
+from tools.photos import get_place_photos, format_photos_markdown, append_photos_block, PHOTO_MARKER
 
 load_dotenv()
 
@@ -103,6 +107,55 @@ def _check_ambiguous(message: str):
     return None
 
 
+def _is_pdf_request(message: str) -> bool:
+    """Détection déterministe d'une demande de PDF / fichier / offline."""
+    msg = (message or "").lower()
+    pdf_keywords = [
+        "pdf", "fichier", "document", "export", "exporter",
+        "télécharger", "telecharger", "hors connexion", "offline",
+        "sans internet", "coupure internet", "à imprimer", "a imprimer",
+        "version imprimable", "version offline", "kit urgence", "urgence",
+    ]
+    return any(keyword in msg for keyword in pdf_keywords)
+
+
+def _pdf_mode(message: str) -> str:
+    """
+    Détermine le mode du PDF ("emergency" ou "normal") à partir du message.
+    Centralisé ici pour être utilisé à la fois par le prompt et par le fallback.
+    """
+    msg = (message or "").lower()
+    urgence_keywords = [
+        "urgence", "offline", "hors connexion", "sans internet", "coupure internet", "kit urgence"
+    ]
+    return "emergency" if any(k in msg for k in urgence_keywords) else "normal"
+
+
+def _pdf_priority_prompt(message: str) -> str:
+    """Ajoute un rappel très prioritaire uniquement quand l'utilisateur demande un PDF."""
+    if not _is_pdf_request(message):
+        return ""
+
+    mode = _pdf_mode(message)
+
+    return f"""
+
+═══ RAPPEL PRIORITAIRE PDF POUR CETTE DEMANDE ═══
+L'utilisateur demande un PDF / fichier / document / export / version offline.
+Tu DOIS obligatoirement terminer par un appel à generate_pdf_file.
+Répondre avec du texte seul est INTERDIT.
+
+Ordre obligatoire :
+1. Appelle d'abord les outils nécessaires selon la demande utilisateur.
+2. Construis un contenu complet, propre et lisible pour le PDF.
+3. Appelle generate_pdf_file(title, content, mode="{mode}").
+4. Dans la réponse finale, indique clairement le chemin retourné par l'outil PDF.
+
+Si tu utilises create_travel_plan, tu peux mettre son résultat dans le PDF,
+mais tu dois quand même appeler generate_pdf_file après.
+"""
+
+
 # Mapping mois (français + anglais + numérique) → numéro
 MOIS_FR = {
     "janvier": 1, "février": 2, "fevrier": 2, "mars": 3, "avril": 4,
@@ -118,6 +171,7 @@ MOIS_NOMS = {
 }
 
 
+
 def _parse_month(month):
     m = str(month).strip().lower()
     if m.isdigit():
@@ -126,10 +180,14 @@ def _parse_month(month):
     return MOIS_FR.get(m)
 
 
+PHOTO_TOOLS = {"get_hotels_info", "get_country_info", "search_destination_info"}
+def _extract_photos_block(tool_content: str) -> str | None:
+    if tool_content and PHOTO_MARKER in tool_content:
+        return tool_content.split(PHOTO_MARKER, 1)[1]
+    return None
 # ══════════════════════════════════════════════════════════════
 #  TOOLS
 # ══════════════════════════════════════════════════════════════
-
 @tool
 def search_destination_info(destination: str, query: str) -> str:
     """
@@ -143,26 +201,36 @@ def search_destination_info(destination: str, query: str) -> str:
         query: Sujet recherché (ex: "musées", "restaurants", "quartiers")
 
     Returns:
-        Informations touristiques issues de Wikivoyage
+        Informations touristiques issues de Wikivoyage, avec des photos réelles de la
+        destination ajoutées automatiquement à la fin (affichage automatique).
     """
     try:
         results = search_rag(destination, query)
 
         if isinstance(results, dict):
             if "documents" in results and results["documents"]:
-                chunks = results["documents"][0][:10]  # top-k=10
-                return "\n\n---\n\n".join(chunks)
-            if "error" in results:
+                chunks = results["documents"][0][:10]
+                text = "\n\n---\n\n".join(chunks)
+            elif "error" in results:
                 return f"Erreur : {results['error']}"
+            else:
+                text = str(results)
+        elif isinstance(results, list):
+            text = "\n\n---\n\n".join(results[:10])
+        else:
+            text = str(results)
 
-        if isinstance(results, list):
-            return "\n\n---\n\n".join(results[:10])
+        try:
+            photos = get_place_photos(destination, max_photos=4)
+        except Exception as e:
+            print(f"Photos destination indisponibles pour '{destination}' : {e}")
+            photos = []
 
-        return str(results)
+        photos_markdown = format_photos_markdown(destination, photos)
+        return append_photos_block(text, photos_markdown)
 
     except Exception as e:
         return f"Erreur lors de la recherche : {str(e)}"
-
 
 @tool
 def get_weather_info(city: str) -> str:
@@ -282,21 +350,26 @@ def get_hotels_info(city: str) -> str:
 
 
 @tool
-def get_restaurants_info(city: str) -> str:
+def get_restaurants_info(location: str, count: int = 5) -> str:
     """
-    Recherche des restaurants et cafés RÉELS pour une ville (où manger, gastronomie).
+    Recherche des restaurants et cafés RÉELS près d'un lieu (où manger, gastronomie).
     OBLIGATOIRE pour toute question sur : restaurants, cafés, où manger, gastronomie,
     spécialités culinaires, bonnes adresses pour dîner.
-    NE JAMAIS inventer de noms de restaurants ou de prix depuis ta mémoire.
-    Les prix/menus ne sont PAS disponibles → orienter vers TheFork, Google Maps ou TripAdvisor.
+    NE JAMAIS inventer de noms de restaurants, de prix ou de notes depuis ta mémoire.
 
     Args:
-        city: Nom de la ville
+        location: Lieu le PLUS PRÉCIS donné par l'utilisateur — garde le quartier,
+                  l'arrondissement ou l'adresse s'il les a précisés
+                  (ex: "Paris 12 Nation", "Nation, Paris 12e", "près de la gare de Lyon"),
+                  PAS seulement "Paris".
+        count: Nombre de restaurants demandé par l'utilisateur (ex: 2, 5). Défaut 5.
+               Si l'utilisateur dit "2 restaurants", passe count=2.
 
     Returns:
-        Liste de restaurants/cafés réels (Geoapify) + conseils gastronomie (Wikivoyage)
+        Liste de restaurants/cafés réels (cartes : prix, note, menu, photos, Maps) +
+        conseils gastronomie (Wikivoyage). La liste s'affiche automatiquement.
     """
-    return get_restaurants(city)
+    return get_restaurants(location, count)
 
 
 @tool
@@ -342,6 +415,66 @@ def estimate_trip_budget(destination: str, origin: str = "", days: int = 3,
         Le budget déjà calculé (Vol / Hébergement / Vie sur place / TOTAL) à présenter tel quel.
     """
     return estimate_budget(destination, origin, days, style, month)
+
+
+def _do_generate_pdf(title: str, content: str, mode: str = "normal") -> str:
+    """
+    Logique de génération du PDF, factorisée pour être appelée :
+      1. par le tool generate_pdf_file (quand le LLM décide de l'appeler),
+      2. par le fallback déterministe dans chat()/chat_stream() (quand le LLM
+         "oublie" de l'appeler alors que l'utilisateur a explicitement demandé un PDF).
+    """
+    if mode == "emergency":
+        content = f"""
+DOCUMENT DE VOYAGE OFFLINE / URGENCE
+
+{content}
+
+CHECKLIST URGENCE :
+- Passeport / carte d'identité
+- Billets et réservations
+- Adresse de l'hôtel
+- Numéros d'urgence locaux
+- Assurance voyage
+- Contacts personnels
+- Médicaments importants
+- Batterie externe
+- Copies des documents
+- Plan B sans internet
+"""
+
+    filepath = generate_pdf(title, content)
+    return f"PDF généré avec succès : {filepath}"
+
+
+@tool
+def generate_pdf_file(title: str, content: str, mode: str = "normal") -> str:
+    """
+    Génère un PDF personnalisé.
+
+    Modes :
+    - normal : PDF simple demandé par l'utilisateur
+      Exemples : résumé de voyage, programme, budget, checklist, infos hôtel, notes.
+    - emergency : PDF urgence/offline
+      Exemples : coupure internet, numéros utiles, adresse hôtel, restos proches,
+      contacts, checklist, plan B, phrases utiles.
+
+    IMPORTANT :
+    Ce tool ne cherche pas les informations.
+    L'agent doit d'abord appeler les autres tools nécessaires, puis générer le PDF.
+
+    Args:
+        title: Titre du PDF
+        content: Contenu complet à mettre dans le PDF
+        mode: "normal" ou "emergency"
+
+    Returns:
+        Chemin du fichier PDF généré
+    """
+    try:
+        return _do_generate_pdf(title, content, mode)
+    except Exception as e:
+        return f"Erreur lors de la génération du PDF : {str(e)}"
 
 
 @tool
@@ -432,8 +565,11 @@ Autre exemple :
 
 7. get_restaurants_info(city)
    → Restaurants et cafés RÉELS d'une ville (où manger, gastronomie)
-   → Tu n'as JAMAIS les prix/menus → oriente vers TheFork / Google Maps / TripAdvisor
-   → NE JAMAIS inventer de noms de restaurants
+   → L'outil fournit, quand disponible : prix, note Google, téléphone, site, lien MENU,
+     lien Google Maps et plusieurs PHOTOS. Présente-les tels quels et GARDE tous les liens.
+   → Le lien Menu vient du site du resto ; s'il manque pour une adresse, oriente vers
+     le site ou Google Maps pour cette adresse
+   → NE JAMAIS inventer de noms de restaurants, de prix, de notes ou de liens
 
 8. get_flights_info(origin, destination, month)
    → VRAIS prix d'un vol (aller-retour) entre deux villes (Google Flights)
@@ -448,6 +584,15 @@ Autre exemple :
    → Si la ville de DÉPART manque, DEMANDE-la
    → Déduis le `style` (éco/moyen/confort) du profil de l'utilisateur si possible
 
+10. generate_pdf_file(title, content, mode)
+   → Génère un PDF personnalisé.
+   → mode="normal" pour un PDF simple : résumé de voyage, budget, programme,
+     checklist, notes, informations demandées.
+   → mode="emergency" pour un PDF urgence/offline : coupure internet, numéros utiles,
+     adresse hôtel, restaurants proches, contacts, checklist, plan B.
+   → IMPORTANT : ce tool ne cherche pas les informations. Avant de générer le PDF,
+     appelle les tools nécessaires selon la demande, puis mets leurs résultats dans le PDF.
+
 ═══ ROUTING (OBLIGATOIRE) ═══
 - VILLE (que voir, que faire, culture, HISTOIRE, "raconte-moi", "parle-moi de") → search_destination_info
 - PAYS (capitale, monnaie, langue, population) → get_country_info
@@ -458,6 +603,19 @@ Autre exemple :
 - VOL / PRIX DU VOL / BILLET D'AVION → get_flights_info (demande la ville de départ si elle manque ; passe le mois si donné)
 - BUDGET TOTAL / COÛT D'UN VOYAGE / "ça revient à combien" → estimate_trip_budget (demande la ville de départ si elle manque)
 - ITINÉRAIRE / PROGRAMME / PLANNING / "organise mon voyage" → create_travel_plan (recopie son résultat tel quel, UNE SEULE FOIS)
+- PDF SIMPLE / RÉSUMÉ / PROGRAMME / CHECKLIST / NOTES → generate_pdf_file mode="normal"
+- PDF URGENCE / OFFLINE / SANS INTERNET / COUPURE INTERNET → generate_pdf_file mode="emergency"
+⚠️ RÈGLE PDF CRITIQUE :
+Si l'utilisateur demande un PDF, un fichier, un document, un export, une version à télécharger,
+une version offline ou hors connexion, tu DOIS obligatoirement appeler generate_pdf_file à la fin.
+
+Répondre avec du texte seul est interdit dans ce cas.
+
+Ordre obligatoire :
+1. Appeler les tools nécessaires selon la demande.
+2. Construire le contenu complet du PDF.
+3. Appeler generate_pdf_file(title, content, mode).
+4. Répondre avec le chemin du fichier retourné.
 
 ⚠️ RÈGLE ITINÉRAIRE CRITIQUE (anti-doublon) :
 create_travel_plan renvoie un itinéraire DÉJÀ complet et formaté (les journées + le budget estimé).
@@ -481,6 +639,24 @@ d'un mois futur. Pour "à [ville] en [mois]", utilise get_seasonal_weather_info 
 (quoi emporter, etc.) sur ces moyennes saisonnières.
 
 ⚠️ RÈGLE PAYS : si la question mentionne un PAYS, tu DOIS appeler get_country_info.
+
+⚠️ RÈGLE RESTAURANTS — PRIX, MENU ET PHOTOS :
+get_restaurants_info peut renvoyer, pour chaque adresse : une fourchette de prix, une note
+Google, un téléphone, un site, un lien MENU, un lien Google Maps et plusieurs liens PHOTO.
+Reproduis ces éléments tels qu'ils sont renvoyés et CONSERVE tous les liens : ne les
+supprime pas, ne les tronque pas, ne les modifie pas en reformulant (les URL de photos
+sont longues, recopie-les intégralement). Quand un lien Menu est présent, affiche-le ;
+quand il manque pour une adresse, oriente vers le site ou Google Maps pour celle-ci.
+Passe à get_restaurants_info le lieu LE PLUS PRÉCIS donné par l'utilisateur (quartier,
+arrondissement, adresse) — ex. "Paris 12 Nation", PAS seulement "Paris". Si l'utilisateur
+indique un nombre (ex. « 2 restaurants »), passe ce nombre dans le paramètre count.
+IMPORTANT — AFFICHAGE AUTOMATIQUE : quand tu utilises get_restaurants_info, la liste
+complète des restaurants (cartes avec photos et menus) est ajoutée AUTOMATIQUEMENT après
+ta réponse par le système. Tu dois donc écrire UNIQUEMENT une courte introduction
+(1 à 2 phrases), personnalisée selon le profil si pertinent (budget, régime, intérêts).
+NE reliste PAS les restaurants toi-même, NE répète PAS les noms un par un, NE recopie
+AUCUN lien, photo, prix ou menu : tout cela s'affiche tout seul juste après. Ne fabrique
+jamais de restaurant, de prix ou de lien.
 
 ⚠️ RÈGLE VOL — VILLE DE DESTINATION PRÉCISE :
 Pour chercher un vol, la DESTINATION doit être une VILLE précise (un aéroport), JAMAIS un pays.
@@ -574,6 +750,7 @@ class TravelBuddyAgent:
             get_flights_info,
             estimate_trip_budget,
             create_travel_plan,
+            generate_pdf_file,
         ]
 
         # Cache des agents par fournisseur (openai / mistral / huggingface).
@@ -638,6 +815,33 @@ Utilise ces informations systématiquement pour :
         return SYSTEM_PROMPT + profile_section
 
     # ──────────────────────────────────────────────
+    #  Fallback déterministe : force la génération du PDF si le LLM ne l'a pas fait
+    # ──────────────────────────────────────────────
+    def _ensure_pdf_generated(self, message: str, tools_used: list, content_for_pdf: str) -> str | None:
+        """
+        Si l'utilisateur a explicitement demandé un PDF/fichier/document mais que le LLM
+        n'a PAS appelé generate_pdf_file (l'instruction dans le prompt est une consigne,
+        pas une garantie), on génère le PDF nous-mêmes en Python avec ce qu'on a récupéré.
+        Retourne la ligne "PDF généré avec succès : ..." à ajouter à la réponse, ou None.
+        """
+        if not _is_pdf_request(message):
+            return None
+        if "generate_pdf_file" in tools_used:
+            return None
+
+        mode = _pdf_mode(message)
+        title = "Fiche d'urgence de voyage" if mode == "emergency" else "Récapitulatif de voyage"
+        pdf_content = (content_for_pdf or "").strip() or message
+
+        try:
+            result = _do_generate_pdf(title, pdf_content, mode)
+            print(f"(fallback) PDF généré car le LLM n'avait pas appelé l'outil : {result}")
+            return result
+        except Exception as e:
+            print(f"(fallback) Erreur lors de la génération forcée du PDF : {e}")
+            return None
+
+    # ──────────────────────────────────────────────
     #  Chat NON-streaming (réponse complète)
     # ──────────────────────────────────────────────
     def chat(
@@ -674,7 +878,7 @@ Utilise ces informations systématiquement pour :
                 "user_id": user_id,
             }
 
-        full_system_prompt = self._build_system_prompt(user_id)
+        full_system_prompt = self._build_system_prompt(user_id) + _pdf_priority_prompt(message)
 
         if thread_id is None:
             thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
@@ -684,23 +888,50 @@ Utilise ces informations systématiquement pour :
         inputs = {"messages": [system_message, ("user", message)]}
 
         response_text = ""
+        restaurants_block = None
+        pdf_file_block = None
         tools_used = []
 
         try:
             for chunk in executor.stream(inputs, config, stream_mode="values"):
                 message_obj = chunk["messages"][-1]
+                is_tool_msg = type(message_obj).__name__ == "ToolMessage"
 
-                if hasattr(message_obj, "content") and message_obj.content:
+                # Capture la sortie brute du tool restaurants (cartes déterministes)
+                if is_tool_msg and getattr(message_obj, "name", "") == "get_restaurants_info":
+                    restaurants_block = message_obj.content
+
+                # Capture la sortie du tool PDF pour garantir que le chemin est visible
+                if is_tool_msg and getattr(message_obj, "name", "") == "generate_pdf_file":
+                    pdf_file_block = message_obj.content
+
+                # Le texte final = dernier message NON-tool ayant du contenu (l'IA)
+                if not is_tool_msg and hasattr(message_obj, "content") and message_obj.content:
                     response_text = message_obj.content
 
                 if hasattr(message_obj, "tool_calls") and message_obj.tool_calls:
                     for tool_call in message_obj.tool_calls:
                         tools_used.append(tool_call.get("name", "unknown"))
 
+            # On ajoute les cartes restaurants telles quelles (jamais abrégées par le LLM)
+            final_text = response_text or "Désolé, je n'ai pas pu générer de réponse."
+            if restaurants_block:
+                final_text = f"{response_text}\n\n{restaurants_block}" if response_text else restaurants_block
+
+            if pdf_file_block and pdf_file_block not in final_text:
+                final_text = f"{final_text}\n\n{pdf_file_block}"
+
+            # FALLBACK DÉTERMINISTE : le PDF n'a jamais été généré par le LLM alors
+            # que l'utilisateur en a demandé un → on le génère nous-mêmes en Python.
+            forced_pdf_line = self._ensure_pdf_generated(message, tools_used, final_text)
+            if forced_pdf_line:
+                final_text = f"{final_text}\n\n{forced_pdf_line}"
+                tools_used.append("generate_pdf_file")
+
             print(f"Réponse générée (tools utilisés: {tools_used})")
 
             return {
-                "response": response_text or "Désolé, je n'ai pas pu générer de réponse.",
+                "response": final_text,
                 "thread_id": thread_id,
                 "tools_used": list(set(tools_used)),
                 "user_id": user_id,
@@ -744,7 +975,7 @@ Utilise ces informations systématiquement pour :
             yield {"type": "done", "thread_id": thread_id, "tools_used": []}
             return
 
-        full_system_prompt = self._build_system_prompt(user_id)
+        full_system_prompt = self._build_system_prompt(user_id) + _pdf_priority_prompt(message)
 
         if thread_id is None:
             thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
@@ -754,10 +985,24 @@ Utilise ces informations systématiquement pour :
         inputs = {"messages": [system_message, ("user", message)]}
 
         tools_used = []
+        restaurants_block = None
+        pdf_file_block = None
+        accumulated_text = ""  # utilisé comme contenu de secours pour le fallback PDF
+
         try:
             for chunk, meta in executor.stream(
                 inputs, config, stream_mode="messages"
             ):
+                # Capture la sortie brute du tool restaurants (sera ajoutée à la fin)
+                if type(chunk).__name__ == "ToolMessage" and getattr(chunk, "name", "") == "get_restaurants_info":
+                    restaurants_block = chunk.content
+                    continue
+
+                # Capture la sortie du tool PDF (sera ajoutée à la fin si nécessaire)
+                if type(chunk).__name__ == "ToolMessage" and getattr(chunk, "name", "") == "generate_pdf_file":
+                    pdf_file_block = chunk.content
+                    continue
+
                 if isinstance(chunk, AIMessageChunk):
                     # Récupère le nom des outils appelés (morceaux d'appel d'outil)
                     for tcc in (chunk.tool_call_chunks or []):
@@ -774,8 +1019,27 @@ Utilise ces informations systématiquement pour :
                                 for part in content
                             )
                         if content:
+                            accumulated_text += content
                             yield {"type": "token", "content": content}
                 # On ne diffuse PAS le contenu brut des outils (ToolMessage)
+
+            # Les cartes restaurants sont ajoutées telles quelles, après l'intro du LLM
+            if restaurants_block:
+                accumulated_text += "\n\n" + restaurants_block
+                yield {"type": "token", "content": "\n\n" + restaurants_block}
+
+            # Le chemin du PDF est ajouté pour être sûr qu'il apparaît côté frontend
+            if pdf_file_block:
+                accumulated_text += "\n\n" + pdf_file_block
+                yield {"type": "token", "content": "\n\n" + pdf_file_block}
+
+            # FALLBACK DÉTERMINISTE : le PDF n'a jamais été généré par le LLM alors
+            # que l'utilisateur en a demandé un → on le génère nous-mêmes en Python
+            # et on l'ajoute comme dernier token avant "done".
+            forced_pdf_line = self._ensure_pdf_generated(message, tools_used, accumulated_text)
+            if forced_pdf_line:
+                yield {"type": "token", "content": "\n\n" + forced_pdf_line}
+                tools_used.append("generate_pdf_file")
 
             print(f"Réponse streamée (tools utilisés: {tools_used})")
             yield {

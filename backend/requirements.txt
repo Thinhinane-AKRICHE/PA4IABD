@@ -67,3 +67,5 @@ python-jose[cryptography]==3.3.0
 # Testing (optionnel)
 pytest==8.3.3
 pytest-asyncio==0.24.0
+
+reportlab
