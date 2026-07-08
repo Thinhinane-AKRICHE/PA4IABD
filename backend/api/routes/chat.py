@@ -22,7 +22,7 @@ router = APIRouter(prefix="/chat", tags=["Chat"])
 # quand une position est partagée. On inclut les variantes sans accent car les
 # utilisateurs tapent souvent « a proximite », « pres de moi ».
 LOCATION_PATTERNS = re.compile(
-    r"(près de moi|pres de moi|autour de moi|à proximité|a proximite|à proximite|a proximité|"
+    r"(près de moi|pres de moi|autour de moi|à proximité|a proximite|à proximite|"
     r"près d'ici|pres d'ici|ma position|near me|nearby|around me|close to me|"
     r"dans le coin|par ici)",
     re.IGNORECASE,
@@ -141,6 +141,7 @@ async def chat(
             thread_id=result["thread_id"],
             tools_used=result.get("tools_used", []),
             user_id=user_id,
+            ask_type=result.get("ask_type"),
         )
 
     except Exception as e:
@@ -218,8 +219,12 @@ async def chat_stream(
                 ) + "\n\n"
             elif etype == "done":
                 yield "data: " + json.dumps(
-                    {"type": "done", "thread_id": ev.get("thread_id"),
-                     "tools_used": ev.get("tools_used", [])},
+                    {
+                        "type": "done",
+                        "thread_id": ev.get("thread_id"),
+                        "tools_used": ev.get("tools_used", []),
+                        "ask_type": ev.get("ask_type"),
+                    },
                     ensure_ascii=False,
                 ) + "\n\n"
             elif etype == "error":

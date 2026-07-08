@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { TravelBuddyAPI } from '../lib/api';
 import type { ChatResponse } from '../lib/types';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import Sidebar from '../components/Sidebar';
 
 interface Message {
@@ -13,6 +14,7 @@ interface Message {
   sender: 'user' | 'ai' | 'typing';
   timestamp: Date;
   toolsUsed?: string[];
+  askType?: string | null;
 }
 
 const TOOL_LOADING_MESSAGES: Record<string, string> = {
@@ -41,6 +43,144 @@ const guessTitleFromItinerary = (text: string): string => {
     .trim();
   return (cleaned || 'Mon voyage').slice(0, 80);
 };
+
+// ═══════════════════════════════════════════
+//  CALENDRIER INLINE — affiché sous un message quand ask_type === "date"
+// ═══════════════════════════════════════════
+const MOIS_FR = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
+const JOURS_FR = ['L', 'M', 'M', 'J', 'V', 'S', 'D'];
+
+function InlineDatePicker({ onSelect, disabled, showOneWayOption, onOneWay }: {
+  onSelect: (label: string) => void;
+  disabled?: boolean;
+  showOneWayOption?: boolean;
+  onOneWay?: () => void;
+}) {
+  const today = useMemo(() => new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate()), []);
+  const [viewDate, setViewDate] = useState(new Date(today.getFullYear(), today.getMonth(), 1));
+  const [selected, setSelected] = useState<Date | null>(null);
+
+  const daysInMonth = new Date(viewDate.getFullYear(), viewDate.getMonth() + 1, 0).getDate();
+  // Index du 1er du mois, lundi = 0
+  const firstDayIndex = (new Date(viewDate.getFullYear(), viewDate.getMonth(), 1).getDay() + 6) % 7;
+
+  const cells: (Date | null)[] = [];
+  for (let i = 0; i < firstDayIndex; i++) cells.push(null);
+  for (let d = 1; d <= daysInMonth; d++) cells.push(new Date(viewDate.getFullYear(), viewDate.getMonth(), d));
+
+  const isPast = (d: Date) => d < today;
+  const isToday = (d: Date) => d.getTime() === today.getTime();
+
+  const changeMonth = (delta: number) => {
+    setViewDate(new Date(viewDate.getFullYear(), viewDate.getMonth() + delta, 1));
+  };
+
+  const formatFr = (d: Date) => `${d.getDate()} ${MOIS_FR[d.getMonth()]} ${d.getFullYear()}`;
+
+  const canGoPrev = viewDate.getFullYear() > today.getFullYear()
+    || (viewDate.getFullYear() === today.getFullYear() && viewDate.getMonth() > today.getMonth());
+
+  return (
+    <div className="mt-2 bg-white border border-[#E5E5DC] rounded-2xl p-3 w-72 shadow-sm">
+      {showOneWayOption && (
+        <button
+          onClick={() => onOneWay && onOneWay()}
+          disabled={disabled}
+          className="w-full mb-3 py-2 border border-[#8B7355] text-[#8B7355] rounded-lg text-sm font-medium hover:bg-[#F5F0E8] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          ✈️ Aller simple (pas de retour)
+        </button>
+      )}
+      <div className="flex items-center justify-between mb-2">
+        <button
+          onClick={() => canGoPrev && changeMonth(-1)}
+          disabled={!canGoPrev}
+          className="p-1 rounded hover:bg-[#F5F5F0] text-[#666] disabled:opacity-30 disabled:cursor-not-allowed"
+          title="Mois précédent"
+        >
+          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
+          </svg>
+        </button>
+        <span className="text-sm font-medium text-[#2D2D2D] capitalize">
+          {MOIS_FR[viewDate.getMonth()]} {viewDate.getFullYear()}
+        </span>
+        <button
+          onClick={() => changeMonth(1)}
+          className="p-1 rounded hover:bg-[#F5F5F0] text-[#666]"
+          title="Mois suivant"
+        >
+          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+          </svg>
+        </button>
+      </div>
+
+      <div className="grid grid-cols-7 gap-1 mb-1">
+        {JOURS_FR.map((d, i) => (
+          <div key={i} className="text-center text-[10px] font-medium text-[#999]">{d}</div>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-7 gap-1">
+        {cells.map((d, i) => {
+          if (!d) return <div key={i} />;
+          const past = isPast(d);
+          const sel = selected && d.toDateString() === selected.toDateString();
+          return (
+            <button
+              key={i}
+              disabled={past || disabled}
+              onClick={() => setSelected(d)}
+              className={`text-xs h-7 rounded-lg transition-colors relative ${
+                past
+                  ? 'text-[#ccc] cursor-not-allowed'
+                  : sel
+                    ? 'bg-[#2D2D2D] text-white'
+                    : 'text-[#2D2D2D] hover:bg-[#F5F0E8]'
+              }`}
+            >
+              {d.getDate()}
+              {isToday(d) && !sel && (
+                <span className="absolute bottom-0.5 left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-[#8B7355]" />
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      <button
+        onClick={() => selected && onSelect(formatFr(selected))}
+        disabled={!selected || disabled}
+        className="mt-3 w-full py-2 bg-[#2D2D2D] text-white rounded-lg text-sm font-medium disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[#1a1a1a] transition-colors"
+      >
+        {selected ? `Valider le ${formatFr(selected)}` : 'Choisissez une date'}
+      </button>
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════
+//  DÉTECTION DE SECOURS CÔTÉ FRONTEND (ask_type)
+// ═══════════════════════════════════════════
+// Le backend calcule déjà ask_type et l'envoie dans l'événement "done" du SSE,
+// mais tant que lib/api.ts ne le fait pas transiter jusqu'ici, on le redétecte
+// nous-mêmes ici avec les mêmes mots-clés, pour que le calendrier fonctionne
+// dès maintenant. Si lib/api.ts est mis à jour plus tard, info.ask_type prendra
+// le dessus automatiquement (voir l'appel ?? ci-dessous).
+// Volontairement TRÈS TOLÉRANT sur la formulation : on vérifie juste la présence
+// des mots "date" / "retour" / "aller simple", pas des phrases exactes, pour que
+// le widget s'affiche même si le LLM reformule différemment d'un tour à l'autre.
+function detectAskTypeClient(text: string, toolsUsed?: string[]): string | null {
+  if (toolsUsed && toolsUsed.length > 0) return null;
+  if (!text || !text.includes('?')) return null;
+  const lower = text.toLowerCase();
+  const hasDate = lower.includes('date');
+  const hasReturn = lower.includes('retour') || lower.includes('aller simple') || lower.includes('one-way') || lower.includes('one way');
+  if (hasDate && hasReturn) return 'return_date';
+  if (hasDate) return 'date';
+  return null;
+}
 
 function ChatInterface() {
   const router = useRouter();
@@ -97,6 +237,24 @@ function ChatInterface() {
           className="h-44 w-64 sm:h-52 sm:w-72 object-cover rounded-xl border border-[#E5E5DC] shadow-sm mr-3 mb-3 group-hover:opacity-90 group-hover:scale-[1.02] transition-all duration-200"
         />
       </button>
+    ),
+    // ── Tableaux Markdown stylés (vols, comparatifs, budgets...) ──
+    table: ({ node, ...props }: any) => (
+      <div className="overflow-x-auto my-3 rounded-xl border border-[#E5E5DC]">
+        <table className="w-full text-sm border-collapse" {...props} />
+      </div>
+    ),
+    thead: ({ node, ...props }: any) => (
+      <thead className="bg-[#F5F0E8]" {...props} />
+    ),
+    th: ({ node, ...props }: any) => (
+      <th className="text-left font-semibold text-[#2D2D2D] px-3 py-2 border-b border-[#E5E5DC] whitespace-nowrap" {...props} />
+    ),
+    td: ({ node, ...props }: any) => (
+      <td className="px-3 py-2 border-b border-[#F0EFEA] text-[#2D2D2D] align-top" {...props} />
+    ),
+    tr: ({ node, ...props }: any) => (
+      <tr className="even:bg-[#FAF8F5]" {...props} />
     ),
   }), []);
 
@@ -264,8 +422,11 @@ function ChatInterface() {
     }
   };
 
-  const handleSendMessage = async () => {
-    const message = inputValue.trim();
+  // handleSendMessage accepte maintenant un message optionnel : utilisé par le
+  // calendrier inline pour envoyer directement la date choisie sans passer par
+  // le champ de saisie.
+  const handleSendMessage = async (overrideMessage?: string) => {
+    const message = (overrideMessage ?? inputValue).trim();
     if (!message || isLoading) return;
 
     let coords = userLocation;
@@ -282,7 +443,7 @@ function ChatInterface() {
             timestamp: new Date(),
           },
         ]);
-        setInputValue('');
+        if (!overrideMessage) setInputValue('');
         return;
       }
     }
@@ -295,7 +456,7 @@ function ChatInterface() {
     };
 
     setMessages(prev => [...prev, userMessage]);
-    setInputValue('');
+    if (!overrideMessage) setInputValue('');
     setIsLoading(true);
     setConnectionError(null);
 
@@ -355,13 +516,17 @@ function ChatInterface() {
             setMessages(prev => prev.map(m => (m.id === aiId ? { ...m, text: acc } : m)));
           }
         },
-        (info: { thread_id: string; tools_used: string[] }) => {
+        (info: { thread_id: string; tools_used: string[]; ask_type?: string | null }) => {
           if (info.thread_id) setThreadId(info.thread_id);
+          // info.ask_type vient du backend (une fois lib/api.ts branché) ; tant que ce
+          // n'est pas le cas, on retombe sur la détection de secours côté frontend.
+          const resolvedAskType = info.ask_type ?? detectAskTypeClient(acc, info.tools_used);
           if (!started) {
             started = true;
             showFirstChunk(info.tools_used);
+            setMessages(prev => prev.map(m => (m.id === aiId ? { ...m, askType: resolvedAskType } : m)));
           } else {
-            setMessages(prev => prev.map(m => (m.id === aiId ? { ...m, toolsUsed: info.tools_used } : m)));
+            setMessages(prev => prev.map(m => (m.id === aiId ? { ...m, toolsUsed: info.tools_used, askType: resolvedAskType } : m)));
           }
           setConversationsRefresh(n => n + 1);
         },
@@ -413,6 +578,8 @@ function ChatInterface() {
       </div>
     );
   }
+
+  const lastMessageId = messages.length ? messages[messages.length - 1].id : null;
 
   return (
     <div className="flex h-screen bg-[#F5F5F0]">
@@ -487,8 +654,8 @@ function ChatInterface() {
                           : 'bg-white border border-[#E5E5DC] text-[#2D2D2D]'
                       }`}>
                         {message.sender === 'ai' ? (
-                          <div className="text-[15px] leading-relaxed break-words prose prose-base max-w-none prose-p:my-2.5 prose-li:my-1 prose-ul:my-1.5 prose-ol:my-1.5 prose-headings:my-3 prose-strong:text-[#2D2D2D] prose-h2:text-lg prose-img:my-0 [&_img]:flex-wrap">
-                            <ReactMarkdown components={markdownComponents}>{withPdfLinks(withHardBreaks(message.text))}</ReactMarkdown>
+                          <div className="text-[15px] leading-relaxed break-words prose prose-base max-w-none prose-p:my-2.5 prose-li:my-1 prose-ul:my-1.5 prose-ol:my-1.5 prose-headings:my-3 prose-strong:text-[#2D2D2D] prose-h2:text-lg prose-img:my-0 prose-table:my-0 [&_img]:flex-wrap">
+                            <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>{withPdfLinks(withHardBreaks(message.text))}</ReactMarkdown>
                           </div>
                         ) : (
                           <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
@@ -570,6 +737,22 @@ function ChatInterface() {
                           </div>
                         )}
                       </div>
+
+                      {/* Calendrier inline : affiché uniquement sous le tout dernier message, tant qu'on n'attend pas déjà une réponse */}
+                      {message.sender === 'ai' && message.askType === 'date' && message.id === lastMessageId && (
+                        <InlineDatePicker
+                          disabled={isLoading}
+                          onSelect={(label) => handleSendMessage(label)}
+                        />
+                      )}
+                      {message.sender === 'ai' && message.askType === 'return_date' && message.id === lastMessageId && (
+                        <InlineDatePicker
+                          disabled={isLoading}
+                          showOneWayOption
+                          onOneWay={() => handleSendMessage("Aller simple, je n'ai pas besoin de billet retour.")}
+                          onSelect={(label) => handleSendMessage(`Date de retour : ${label}`)}
+                        />
+                      )}
 
                       <div className={`mt-1.5 px-1 flex items-center gap-2 ${message.sender === 'user' ? 'justify-end' : 'justify-start'}`}>
                         {message.sender === 'ai' && (
@@ -662,7 +845,7 @@ function ChatInterface() {
               />
 
               <button
-                onClick={handleSendMessage}
+                onClick={() => handleSendMessage()}
                 disabled={isLoading || !inputValue.trim()}
                 className="p-2.5 bg-[#2D2D2D] text-white rounded-xl hover:bg-[#1a1a1a] disabled:opacity-50 disabled:cursor-not-allowed transition-all flex-shrink-0 shadow-sm hover:shadow-md"
                 title="Envoyer"
