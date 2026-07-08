@@ -13,6 +13,7 @@ from models.chat import ChatRequest, ChatResponse, NewConversationResponse
 from api.dependencies import get_agent, get_db_connection
 from api.routes.auth import get_current_user
 from tools.hotels import reverse_geocode_label
+from tools.geo_context import set_user_location
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
 
@@ -37,6 +38,14 @@ def _apply_user_location(message: str, location) -> str:
     Si le message ne contient PAS de formulation de proximité (ex: 'un resto à Rome'),
     on ne touche à rien : l'utilisateur a nommé un lieu explicite, on ne l'écrase pas
     avec sa position.
+
+    IMPORTANT : ce texte reverse-géocodé sert uniquement à donner un lieu lisible
+    au LLM quand l'utilisateur n'en a mentionné aucun. Il ne sert PLUS de source de
+    vérité pour le biais de recherche géographique — celui-ci vient directement des
+    coordonnées GPS via le contextvar (voir set_user_location ci-dessous), pour ne
+    pas dépendre de ce que le LLM choisit de recopier comme paramètre `location`
+    quand le message contient plusieurs mentions de lieu (ex: un lieu tapé par
+    l'utilisateur + 'à proximité' substitué juste après).
     """
     if location is None:
         return message
@@ -103,6 +112,15 @@ async def chat(
 
         user_message = _apply_user_location(request.message, request.location)
 
+        # Position GPS réelle disponible aux tools (restaurants, hôtels...) via
+        # contextvar, indépendamment de ce que le LLM choisit de mettre dans le
+        # paramètre `location` du tool. Endpoint non-streamé = coroutine simple,
+        # le set() ici est visible dans tout le reste du traitement de CETTE requête.
+        if request.location:
+            set_user_location(request.location.lat, request.location.lon)
+        else:
+            set_user_location(None, None)
+
         result = agent.chat(
             message=user_message,
             user_id=user_id,
@@ -146,12 +164,22 @@ async def chat_stream(
     user_message = _apply_user_location(request.message, request.location)
     incoming_thread = request.thread_id
     incoming_provider = request.provider
+    incoming_location = request.location
 
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
     state = {"full_text": "", "thread_id": incoming_thread, "tools_used": []}
 
     def producer():
+        # IMPORTANT : ce code tourne dans un thread Python "classique" (threading.Thread),
+        # pas dans une Task asyncio — il ne hérite donc PAS automatiquement du contexte
+        # (contextvars) de la coroutine appelante. On doit fixer la position GPS ICI,
+        # dans ce thread, sinon get_user_location() renverrait toujours None côté agent.
+        if incoming_location:
+            set_user_location(incoming_location.lat, incoming_location.lon)
+        else:
+            set_user_location(None, None)
+
         try:
             for ev in agent.chat_stream(
                 message=user_message,

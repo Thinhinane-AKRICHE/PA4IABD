@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 
 from tools.rag import search_rag
 from tools.hotels import geocode_location  # géocodeur souple partagé (Google Places + Geoapify)
+from tools.geo_context import get_user_location  # position GPS réelle (contextvar, hors LLM)
 
 load_dotenv()
 
@@ -30,6 +31,29 @@ HTTP_HEADERS = {
 # Rayon (m) utilisé pour biaiser la recherche textuelle Google Places
 # sur les coordonnées réelles de l'utilisateur (GPS ou lieu géocodé).
 TEXT_SEARCH_BIAS_RADIUS = 3000.0
+
+
+def _resolve_coords(query: str) -> tuple[float, float] | None:
+    """
+    Détermine les coordonnées à utiliser pour centrer la recherche.
+
+    Priorité au GPS réel de l'utilisateur (contextvar, fixé par la route /chat
+    à partir de request.location) plutôt qu'au géocodage du texte `query`.
+
+    Pourquoi : `query` vient d'un paramètre de tool rempli par le LLM à partir du
+    message. Quand le message contient plusieurs mentions de lieu (ex: un lieu
+    précis tapé par l'utilisateur + une formulation "à proximité" reverse-géocodée
+    séparément), le LLM peut recopier la mention la moins précise. Le GPS réel,
+    lui, ne transite jamais par le LLM et reste fiable quelle que soit la string
+    que le LLM a choisie.
+
+    Si aucune position GPS n'est disponible pour cette requête (pas de partage
+    navigateur), on retombe sur le géocodage classique du texte `query`.
+    """
+    gps = get_user_location()
+    if gps:
+        return gps
+    return geocode_location(query)
 
 
 def search_restaurants(lat: float, lon: float, limit: int = 10, radius: int = 15000):
@@ -297,8 +321,12 @@ def get_restaurants_data(query: str, limit: int = 10) -> list[dict]:
     """
     Recherche GÉNÉRALE (sans type) : Geoapify autour du lieu + enrichissement Google.
     Renvoie une liste STRUCTURÉE (un dict par adresse), rendue ensuite de façon déterministe.
+
+    Le centre de recherche privilégie le GPS réel de l'utilisateur (voir _resolve_coords) ;
+    le géocodage du texte `query` n'est utilisé qu'en secours si aucune position GPS
+    n'a été partagée pour cette requête.
     """
-    coords = geocode_location(query)
+    coords = _resolve_coords(query)
     if coords is None:
         return []
 
@@ -499,6 +527,11 @@ def get_restaurants(query: str, count: int = 10, keyword: str = "") -> str:
     Stratégie : si 'keyword' est fourni → Google Places Text Search biaisé sur la
     position réelle du lieu ; sinon → Geoapify autour du lieu.
 
+    Le centrage géographique privilégie systématiquement le GPS réel de l'utilisateur
+    (contextvar, fixé par la route /chat depuis request.location) plutôt que le
+    géocodage du texte `query` : celui-ci peut être imprécis si le LLM a recopié une
+    mention de lieu moins précise que celle tapée par l'utilisateur (voir _resolve_coords).
+
     IMPORTANT : si une cuisine/type précis est demandé et qu'aucun résultat ne
     correspond, on ne bascule JAMAIS vers une liste générique non filtrée (ça
     induirait l'utilisateur en erreur en lui montrant des lieux hors sujet, comme
@@ -511,7 +544,7 @@ def get_restaurants(query: str, count: int = 10, keyword: str = "") -> str:
 
     try:
         if keyword:
-            coords = geocode_location(query)
+            coords = _resolve_coords(query)
             data = _search_by_keyword(query, keyword, count, coords)
             primary_result = format_restaurants_markdown(query, data) if data else ""
             keyword_no_match = not data

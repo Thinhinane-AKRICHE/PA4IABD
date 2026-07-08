@@ -1,10 +1,11 @@
 'use client';
 
-import { useState, useRef, useEffect, useMemo } from 'react';
-import { useRouter, usePathname } from 'next/navigation';
+import { useState, useRef, useEffect, useMemo, Suspense } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { TravelBuddyAPI } from '../lib/api';
 import type { ChatResponse } from '../lib/types';
 import ReactMarkdown from 'react-markdown';
+import Sidebar from '../components/Sidebar';
 
 interface Message {
   id: number;
@@ -12,12 +13,6 @@ interface Message {
   sender: 'user' | 'ai' | 'typing';
   timestamp: Date;
   toolsUsed?: string[];
-}
-
-interface Conversation {
-  thread_id: string;
-  titre: string;
-  updated_at: string;
 }
 
 const TOOL_LOADING_MESSAGES: Record<string, string> = {
@@ -29,37 +24,27 @@ const TOOL_LOADING_MESSAGES: Record<string, string> = {
   generate_pdf_file: "Génération du PDF en cours...",
 };
 
-// Détecte une demande de proximité ("près de moi", "autour de moi", etc.)
 const LOCATION_REGEX = /(près de moi|autour de moi|à proximité|près d'ici|pres de moi|ma position|near me|nearby|around me|close to me)/i;
-
-// Détecte une demande de PDF / fichier / export (même liste de mots-clés que le backend
-// _is_pdf_request, pour que le message de chargement corresponde à ce que fait l'agent)
 const PDF_REGEX = /(pdf|fichier|document|export|exporter|t[ée]l[ée]charger|hors connexion|offline|sans internet|coupure internet|[àa] imprimer|version imprimable|version offline|kit urgence|urgence)/i;
 
 const withHardBreaks = (text: string) => text.replace(/(?<!\n)\n(?!\n)/g, '  \n');
 
-// Transforme la ligne de confirmation renvoyée par le tool PDF
-// ("PDF généré avec succès : <chemin>") en vrai lien Markdown cliquable,
-// pour que le composant `a` (nouvel onglet, style personnalisé) s'applique.
 const PDF_LINE_REGEX = /PDF g[ée]n[ée]r[ée](?: avec succ[èe]s)?\s*:\s*(\S+)/gi;
 const withPdfLinks = (text: string) =>
   text.replace(PDF_LINE_REGEX, (_match, path) => `📄 [Télécharger le PDF](${path})`);
 
-// Essaie de deviner un titre lisible à partir de la première ligne non vide
-// d'un itinéraire généré (retire markdown/emoji), pour pré-remplir le prompt
-// de sauvegarde. Simple heuristique, l'utilisateur peut toujours le modifier.
 const guessTitleFromItinerary = (text: string): string => {
   const firstLine = text.split('\n').map(l => l.trim()).find(l => l.length > 0) || '';
   const cleaned = firstLine
     .replace(/[#*_>`]/g, '')
-    .replace(/^[^\p{L}\p{N}]+/u, '') // enlève emoji/symboles en début de ligne
+    .replace(/^[^\p{L}\p{N}]+/u, '')
     .trim();
   return (cleaned || 'Mon voyage').slice(0, 80);
 };
 
-export default function ChatInterface() {
+function ChatInterface() {
   const router = useRouter();
-  const pathname = usePathname();
+  const searchParams = useSearchParams();
   const [messages, setMessages] = useState<Message[]>([
     {
       id: 1,
@@ -72,20 +57,15 @@ export default function ChatInterface() {
   const [isLoading, setIsLoading] = useState(false);
   const [loadingMessage, setLoadingMessage] = useState("Réflexion en cours...");
   const [threadId, setThreadId] = useState<string | null>(null);
-  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [conversationsRefresh, setConversationsRefresh] = useState(0);
   const [apiStatus, setApiStatus] = useState<'checking' | 'online' | 'offline'>('checking');
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
-  const [user, setUser] = useState<any>(null);
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
-  const [showUserMenu, setShowUserMenu] = useState(false);
   const [copiedMessageId, setCopiedMessageId] = useState<number | null>(null);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
-  // Position de l'utilisateur (null = non partagée)
   const [userLocation, setUserLocation] = useState<{ lat: number; lon: number } | null>(null);
   const [locStatus, setLocStatus] = useState<'idle' | 'asking' | 'granted' | 'denied'>('idle');
   const [selectedProvider, setSelectedProvider] = useState('openai');
-  // Sauvegarde de voyages : id du message en cours d'enregistrement, et set des messages déjà enregistrés
   const [savingVoyageId, setSavingVoyageId] = useState<number | null>(null);
   const [savedVoyageIds, setSavedVoyageIds] = useState<Set<number>>(new Set());
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -99,14 +79,10 @@ export default function ChatInterface() {
     strong: ({ node, ...props }: any) => (
       <strong className="text-[#2D2D2D] font-semibold" {...props} />
     ),
-    a: ({ node, ...props }: any) => (
-      <a
-        className="text-[#8B7355] underline underline-offset-2 hover:text-[#4A3F35] transition-colors"
-        target="_blank"
-        rel="noopener noreferrer"
-        {...props}
-      />
-    ),
+    a: ({ node, ...props }: any) => {
+      const linkClassName = "text-[#8B7355] underline underline-offset-2 hover:text-[#4A3F35] transition-colors";
+      return <a className={linkClassName} target="_blank" rel="noopener noreferrer" {...props} />;
+    },
     img: ({ node, ...props }: any) => (
       <button
         type="button"
@@ -125,15 +101,6 @@ export default function ChatInterface() {
   }), []);
 
   useEffect(() => {
-    const handleResize = () => {
-      if (window.innerWidth < 768) setIsSidebarOpen(false);
-    };
-    handleResize();
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, []);
-
-  useEffect(() => {
     if (!lightboxImage) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setLightboxImage(null);
@@ -146,7 +113,6 @@ export default function ChatInterface() {
     };
   }, [lightboxImage]);
 
-  // ── Demande de position au navigateur (Promise pour pouvoir l'attendre) ──
   const requestLocation = (): Promise<{ lat: number; lon: number } | null> =>
     new Promise((resolve) => {
       if (typeof navigator === 'undefined' || !navigator.geolocation) {
@@ -179,12 +145,43 @@ export default function ChatInterface() {
     await requestLocation();
   };
 
-  const loadConversations = async () => {
+  const handleSelectConversation = async (tid: string) => {
+    setIsLoading(true);
     try {
-      const data = await TravelBuddyAPI.getConversations();
-      setConversations(data.conversations || []);
+      const data = await TravelBuddyAPI.getConversationHistory(tid);
+      const loaded: Message[] = (data.messages || []).map((m: any, i: number) => ({
+        id: Date.now() + i,
+        text: m.content,
+        sender: m.role === 'user' ? 'user' : 'ai',
+        timestamp: m.timestamp ? new Date(m.timestamp) : new Date(),
+        toolsUsed: m.tools_used,
+      }));
+      setMessages(loaded.length ? loaded : [{
+        id: Date.now(),
+        text: "Cette conversation est vide.",
+        sender: 'ai',
+        timestamp: new Date()
+      }]);
+      setThreadId(tid);
     } catch (error) {
-      console.error('Erreur chargement des conversations:', error);
+      console.error('Erreur chargement conversation:', error);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleNewConversation = async () => {
+    try {
+      const result = await TravelBuddyAPI.newConversation();
+      setThreadId(result.thread_id);
+      setMessages([{
+        id: Date.now(),
+        text: "Nouvelle conversation démarrée ! Comment puis-je vous aider ?",
+        sender: 'ai',
+        timestamp: new Date()
+      }]);
+    } catch (error) {
+      console.error('Erreur lors de la création de conversation:', error);
     }
   };
 
@@ -193,14 +190,13 @@ export default function ChatInterface() {
     hasCheckedAuth.current = true;
 
     const token = TravelBuddyAPI.getToken();
-    const savedUser = TravelBuddyAPI.getUser();
-
     if (!token) console.log('Aucun token trouvé');
-    if (savedUser) setUser(savedUser);
 
     setIsCheckingAuth(false);
     checkApiStatus();
-    loadConversations();
+
+    const tid = searchParams.get('thread');
+    if (tid) handleSelectConversation(tid);
   }, []);
 
   const checkApiStatus = async () => {
@@ -245,13 +241,12 @@ export default function ChatInterface() {
     }
   };
 
-  // ── Enregistre un itinéraire généré dans "Mes voyages" ──
   const handleSaveVoyage = async (message: Message) => {
     if (savingVoyageId === message.id || savedVoyageIds.has(message.id)) return;
 
     const suggested = guessTitleFromItinerary(message.text);
     const titre = window.prompt('Titre de ce voyage :', suggested);
-    if (!titre) return; // annulé
+    if (!titre) return;
 
     setSavingVoyageId(message.id);
     try {
@@ -269,76 +264,10 @@ export default function ChatInterface() {
     }
   };
 
-  const handleSelectConversation = async (tid: string) => {
-    if (window.innerWidth < 768) setIsSidebarOpen(false);
-    setIsLoading(true);
-    try {
-      const data = await TravelBuddyAPI.getConversationHistory(tid);
-      const loaded: Message[] = (data.messages || []).map((m: any, i: number) => ({
-        id: Date.now() + i,
-        text: m.content,
-        sender: m.role === 'user' ? 'user' : 'ai',
-        timestamp: m.timestamp ? new Date(m.timestamp) : new Date(),
-        toolsUsed: m.tools_used,
-      }));
-      setMessages(loaded.length ? loaded : [{
-        id: Date.now(),
-        text: "Cette conversation est vide.",
-        sender: 'ai',
-        timestamp: new Date()
-      }]);
-      setThreadId(tid);
-    } catch (error) {
-      console.error('Erreur chargement conversation:', error);
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const formatConvDate = (iso: string) => {
-    const d = new Date(iso);
-    return d.toLocaleString('fr-FR', {
-      day: '2-digit', month: '2-digit',
-      hour: '2-digit', minute: '2-digit',
-    });
-  };
-
-  const handleDeleteConversation = async (tid: string, e: any) => {
-    e.stopPropagation();
-    if (!window.confirm('Supprimer cette conversation ? Cette action est définitive.')) return;
-    try {
-      await TravelBuddyAPI.deleteConversation(tid);
-      setConversations((prev) => prev.filter((c) => c.thread_id !== tid));
-      if (threadId === tid) {
-        setThreadId(null);
-        setMessages([{
-          id: Date.now(),
-          text: "Conversation supprimée. Démarrez-en une nouvelle !",
-          sender: 'ai',
-          timestamp: new Date(),
-        }]);
-      }
-    } catch (error) {
-      console.error('Erreur suppression conversation:', error);
-    }
-  };
-
-  const goTo = (path: string) => {
-    if (window.innerWidth < 768) setIsSidebarOpen(false);
-    router.push(path);
-  };
-
-  // ============================================================
-  //  ENVOI D'UN MESSAGE — version STREAMING
-  // ============================================================
   const handleSendMessage = async () => {
     const message = inputValue.trim();
     if (!message || isLoading) return;
 
-    if (window.innerWidth < 768) setIsSidebarOpen(false);
-
-    // ── Position : si le message évoque la proximité et qu'on ne l'a pas,
-    //    on la demande au navigateur avant d'envoyer. ──
     let coords = userLocation;
     if (LOCATION_REGEX.test(message) && !coords) {
       coords = await requestLocation();
@@ -434,7 +363,7 @@ export default function ChatInterface() {
           } else {
             setMessages(prev => prev.map(m => (m.id === aiId ? { ...m, toolsUsed: info.tools_used } : m)));
           }
-          loadConversations();
+          setConversationsRefresh(n => n + 1);
         },
         (detail: string) => { throw new Error(detail); },
         selectedProvider,
@@ -470,40 +399,6 @@ export default function ChatInterface() {
     }
   };
 
-  const handleNewConversation = async () => {
-    try {
-      const result = await TravelBuddyAPI.newConversation();
-      setThreadId(result.thread_id);
-      setMessages([{
-        id: Date.now(),
-        text: "Nouvelle conversation démarrée ! Comment puis-je vous aider ?",
-        sender: 'ai',
-        timestamp: new Date()
-      }]);
-    } catch (error) {
-      console.error('Erreur lors de la création de conversation:', error);
-    }
-  };
-
-  const handleLogout = async () => {
-    try {
-      await TravelBuddyAPI.logout();
-      window.location.replace('/login');
-    } catch (error) {
-      console.error('Erreur lors de la déconnexion:', error);
-      window.location.replace('/login');
-    }
-  };
-
-  const getDisplayName = () => {
-    if (!user) return 'Chargement...';
-    if (user.prenom && user.nom) return `${user.prenom} ${user.nom}`;
-    if (user.nom) return user.nom;
-    if (user.name) return user.name;
-    if (user.email) return user.email.split('@')[0];
-    return 'Utilisateur';
-  };
-
   const formatTime = (date: Date) => {
     return new Date(date).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
   };
@@ -521,211 +416,15 @@ export default function ChatInterface() {
 
   return (
     <div className="flex h-screen bg-[#F5F5F0]">
-      {isSidebarOpen && (
-        <div
-          className="fixed inset-0 bg-black/30 z-40 md:hidden"
-          onClick={() => setIsSidebarOpen(false)}
-        />
-      )}
+      <Sidebar
+        activeThreadId={threadId}
+        onNewConversation={handleNewConversation}
+        onSelectConversation={handleSelectConversation}
+        refreshSignal={conversationsRefresh}
+      />
 
-      {/* Sidebar */}
-      <aside className={`
-        ${isSidebarOpen ? 'w-64 translate-x-0' : 'w-0 -translate-x-full md:w-16 md:translate-x-0'}
-        fixed md:relative z-50 h-full
-        bg-white border-r border-[#E5E5DC] transition-all duration-300 flex flex-col overflow-hidden
-      `}>
-        {/* Header : logo + bouton de repli (remonté en haut) */}
-        <div className="p-4 border-b border-[#E5E5DC] flex items-center justify-between min-w-[64px]">
-          {isSidebarOpen ? (
-            <>
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-8 h-8 bg-gradient-to-br from-[#D4C5B0] to-[#C4B5A0] rounded-lg flex items-center justify-center flex-shrink-0">
-                  <svg className="w-4 h-4 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
-                  </svg>
-                </div>
-                <div className="min-w-0">
-                  <h2 className="font-semibold text-[#2D2D2D] text-sm truncate">TravelBuddy</h2>
-                  <p className="text-xs text-[#999]">AI Assistant</p>
-                </div>
-              </div>
-              <button
-                onClick={() => setIsSidebarOpen(false)}
-                className="hidden md:flex p-1.5 hover:bg-[#F5F5F0] rounded-lg transition-colors flex-shrink-0"
-                title="Réduire le menu"
-              >
-                <svg className="w-4 h-4 text-[#666]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 19l-7-7 7-7m8 14l-7-7 7-7" />
-                </svg>
-              </button>
-            </>
-          ) : (
-            <button
-              onClick={() => setIsSidebarOpen(true)}
-              className="w-8 h-8 bg-gradient-to-br from-[#D4C5B0] to-[#C4B5A0] rounded-lg flex items-center justify-center mx-auto flex-shrink-0 hover:opacity-85 transition-opacity"
-              title="Agrandir le menu"
-            >
-              <svg className="w-4 h-4 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
-              </svg>
-            </button>
-          )}
-        </div>
-
-        <div className="p-3">
-          <button
-            onClick={handleNewConversation}
-            className="w-full bg-white hover:bg-[#F5F5F0] border border-[#E5E5DC] rounded-lg p-2.5 flex items-center justify-center gap-2 transition-all duration-200"
-            title="Nouveau chat"
-          >
-            <svg className="w-4 h-4 text-[#666] flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-            </svg>
-            {isSidebarOpen && <span className="text-[#2D2D2D] text-sm font-medium">Nouveau chat</span>}
-          </button>
-        </div>
-
-        {/* Navigation principale : Tableau de bord (suggestions IA) + Mes voyages */}
-        <div className="px-3 pb-2 space-y-1">
-          <button
-            onClick={() => goTo('/dashboard')}
-            title="Tableau de bord — suggestions de voyages"
-            className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg transition-colors ${
-              pathname === '/dashboard'
-                ? 'bg-[#F5F0E8] text-[#8B7355] font-medium'
-                : 'text-[#2D2D2D] hover:bg-[#F5F5F0]'
-            }`}
-          >
-            <svg className="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
-            </svg>
-            {isSidebarOpen && <span className="text-sm">Tableau de bord</span>}
-          </button>
-
-          <button
-            onClick={() => goTo('/voyages')}
-            title="Mes voyages"
-            className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg transition-colors ${
-              pathname === '/voyages'
-                ? 'bg-[#F5F0E8] text-[#8B7355] font-medium'
-                : 'text-[#2D2D2D] hover:bg-[#F5F5F0]'
-            }`}
-          >
-            <svg className="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.25 14.15v4.25c0 1.094-.787 2.036-1.872 2.18-2.087.277-4.216.42-6.378.42s-4.291-.143-6.378-.42c-1.085-.144-1.872-1.086-1.872-2.18v-4.25m16.5 0a2.18 2.18 0 00.75-1.661V8.706c0-1.081-.768-2.015-1.837-2.175a48.114 48.114 0 00-3.413-.387m4.5 8.006c-.194.165-.42.295-.673.38A23.978 23.978 0 0112 15.75c-2.648 0-5.195-.429-7.577-1.22a2.016 2.016 0 01-.673-.38m0 0A2.18 2.18 0 013 12.489V8.706c0-1.081.768-2.015 1.837-2.175a48.111 48.111 0 013.413-.387m7.5 0V5.25A2.25 2.25 0 0013.5 3h-3a2.25 2.25 0 00-2.25 2.25v.894m7.5 0a48.667 48.667 0 00-7.5 0" />
-            </svg>
-            {isSidebarOpen && <span className="text-sm">Mes voyages</span>}
-          </button>
-        </div>
-
-        <nav className="flex-1 px-2 py-2 overflow-y-auto">
-          {isSidebarOpen && (
-            <p className="px-3 py-1 text-xs font-medium text-[#999] uppercase tracking-wide">Conversations</p>
-          )}
-          {isSidebarOpen && conversations.length === 0 && (
-            <p className="px-3 py-2 text-xs text-[#999]">Aucune conversation pour l'instant.</p>
-          )}
-          <div className="space-y-1 mt-1">
-            {conversations.map((c) => (
-              <div
-                key={c.thread_id}
-                onClick={() => handleSelectConversation(c.thread_id)}
-                title={c.titre}
-                className={`group flex items-center gap-3 px-3 py-2 rounded-lg transition-all duration-200 cursor-pointer ${
-                  threadId === c.thread_id ? 'bg-[#F5F5F0]' : 'hover:bg-[#F5F5F0]'
-                }`}
-              >
-                <svg className="w-5 h-5 flex-shrink-0 text-[#666]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
-                </svg>
-                {isSidebarOpen && (
-                  <div className="flex-1 min-w-0">
-                    <p className="text-sm font-medium text-[#2D2D2D] truncate">{c.titre}</p>
-                    {c.updated_at && (
-                      <p className="text-xs text-[#999]">{formatConvDate(c.updated_at)}</p>
-                    )}
-                  </div>
-                )}
-                {isSidebarOpen && (
-                  <button
-                    onClick={(e) => handleDeleteConversation(c.thread_id, e)}
-                    title="Supprimer la conversation"
-                    className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-red-50 text-[#999] hover:text-red-600 transition-all flex-shrink-0"
-                  >
-                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                    </svg>
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        </nav>
-
-        <div className="border-t border-[#E5E5DC]">
-          <div className="relative">
-            <button
-              onClick={() => setShowUserMenu(!showUserMenu)}
-              className="w-full p-3 flex items-center gap-3 hover:bg-[#F5F5F0] transition-colors"
-            >
-              <div className="w-8 h-8 rounded-full bg-gradient-to-br from-[#C4B5A0] to-[#B4A590] flex items-center justify-center flex-shrink-0">
-                <svg className="w-4 h-4 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
-                </svg>
-              </div>
-              {isSidebarOpen && (
-                <div className="flex-1 text-left min-w-0">
-                  <p className="text-sm font-medium text-[#2D2D2D] truncate">{getDisplayName()}</p>
-                  <div className="flex items-center gap-1.5 mt-0.5">
-                    <div className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${apiStatus === 'online' ? 'bg-green-500' : 'bg-red-400'}`}></div>
-                    <span className="text-xs text-[#999]">{apiStatus === 'online' ? 'En ligne' : 'Hors ligne'}</span>
-                  </div>
-                </div>
-              )}
-              {isSidebarOpen && (
-                <svg className={`w-4 h-4 text-[#999] transition-transform flex-shrink-0 ${showUserMenu ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 15l7-7 7 7" />
-                </svg>
-              )}
-            </button>
-
-            {showUserMenu && isSidebarOpen && (
-              <div className="absolute bottom-full left-0 w-full mb-2 bg-white border border-[#E5E5DC] rounded-lg shadow-lg overflow-hidden z-50">
-                <button
-                  onClick={() => router.push('/profile')}
-                  className="w-full px-4 py-2.5 text-left text-sm text-[#2D2D2D] hover:bg-[#F5F5F0] transition-colors flex items-center gap-2"
-                >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
-                  </svg>
-                  Mon profil
-                </button>
-                <button
-                  onClick={handleLogout}
-                  className="w-full px-4 py-2.5 text-left text-sm text-red-600 hover:bg-red-50 transition-colors flex items-center gap-2 border-t border-[#E5E5DC]"
-                >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
-                  </svg>
-                  Se déconnecter
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      </aside>
-
-      {/* Main Chat Area */}
-      <main className="flex-1 flex flex-col min-w-0" onClick={() => setShowUserMenu(false)}>
+      <main className="flex-1 flex flex-col min-w-0">
         <div className="md:hidden flex items-center gap-3 p-3 border-b border-[#E5E5DC] bg-white">
-          <button
-            onClick={() => setIsSidebarOpen(true)}
-            className="p-2 hover:bg-[#F5F5F0] rounded-lg"
-          >
-            <svg className="w-5 h-5 text-[#666]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 12h16M4 18h16" />
-            </svg>
-          </button>
           <h1 className="font-semibold text-[#2D2D2D] text-sm">TravelBuddy</h1>
         </div>
 
@@ -896,10 +595,8 @@ export default function ChatInterface() {
           </div>
         </div>
 
-        {/* Input Area */}
         <div className="border-t border-[#E5E5DC] bg-white">
           <div className="max-w-5xl mx-auto px-4 py-4">
-            {/* Ligne d'options : modèle + position */}
             <div className="flex items-center gap-2 mb-2 flex-wrap">
               <svg className="w-3.5 h-3.5 text-[#999]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
@@ -916,7 +613,6 @@ export default function ChatInterface() {
                 <option value="mistral">Mistral</option>
               </select>
 
-              {/* Bouton de partage de position */}
               <button
                 onClick={toggleLocation}
                 disabled={isLoading || locStatus === 'asking'}
@@ -987,7 +683,6 @@ export default function ChatInterface() {
         </div>
       </main>
 
-      {/* LIGHTBOX */}
       {lightboxImage && (
         <div
           className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
@@ -1031,5 +726,17 @@ export default function ChatInterface() {
         </div>
       )}
     </div>
+  );
+}
+
+export default function ChatPage() {
+  return (
+    <Suspense fallback={
+      <div className="min-h-screen bg-[#F5F5F0] flex items-center justify-center">
+        <div className="inline-block animate-spin rounded-full h-10 w-10 border-b-2 border-[#2D2D2D]"></div>
+      </div>
+    }>
+      <ChatInterface />
+    </Suspense>
   );
 }
