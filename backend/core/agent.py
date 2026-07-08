@@ -13,6 +13,9 @@ agent.py — Travel Buddy Agent (amélioré par Sirine)
   "oublie" d'appeler generate_pdf_file, le PDF est généré quand même en Python
 + HÔTELS : cartes par hôtel (nom + prix/note + SES photos), affichage automatique
   comme pour les restaurants — jamais réécrit par le LLM
++ ASK_TYPE : détection déterministe (Python) du type de question de clarification
+  posée par l'agent (ex: "date") pour permettre au frontend d'afficher un widget
+  d'aide à la saisie (calendrier) au lieu d'un simple champ texte
 """
 
 import os
@@ -156,6 +159,233 @@ Ordre obligatoire :
 Si tu utilises create_travel_plan, tu peux mettre son résultat dans le PDF,
 mais tu dois quand même appeler generate_pdf_file après.
 """
+
+
+# ═══════════════════════════════════════════
+#  ASK_TYPE — détection déterministe du type de widget d'aide à la saisie
+# ═══════════════════════════════════════════
+# Mots-clés qui signalent que la question posée par l'agent porte sur une DATE.
+# Le system prompt impose au LLM d'utiliser explicitement le mot "date" quand
+# il lui manque cette info, précisément pour que cette détection soit fiable
+# sans dépendre d'un marqueur caché que le LLM pourrait oublier d'émettre.
+def _origin_city_priority_prompt(executor, thread_id: str, message: str) -> str:
+    """
+    Analyse DÉTERMINISTE (via l'historique réel du thread) : si la dernière question
+    de l'assistant demandait la VILLE DE DÉPART (pour un vol ou un budget) OU la
+    VILLE D'ARRIVÉE précise (pour un vol vers un pays/destination floue), alors le
+    message de CE tour-ci est très probablement cette ville — pas une nouvelle
+    demande touristique sur cette ville. Sans ce garde-fou, le LLM peut interpréter
+    "Paris" ou "Tokyo" comme "je veux visiter cette ville" et appeler
+    search_destination_info au lieu de reprendre get_flights_info /
+    estimate_trip_budget avec cette ville — la RÈGLE DE SUIVI du system prompt
+    reste une consigne que le LLM peut ignorer, comme pour la date de retour.
+    """
+    if not thread_id:
+        return ""
+
+    try:
+        state = executor.get_state({"configurable": {"thread_id": thread_id}})
+        history = state.values.get("messages", []) if state and state.values else []
+    except Exception:
+        return ""
+
+    if not history:
+        return ""
+
+    last_ai_text = ""
+    for m in reversed(history):
+        if type(m).__name__ == "AIMessage" and getattr(m, "content", ""):
+            last_ai_text = m.content.lower()
+            break
+
+    if not last_ai_text:
+        return ""
+
+    asked_origin = (
+        ("ville" in last_ai_text and ("départ" in last_ai_text or "depart" in last_ai_text))
+        or "d'où partez" in last_ai_text
+        or "d'ou partez" in last_ai_text
+    )
+    asked_destination = "ville" in last_ai_text and ("arrivée" in last_ai_text or "arrivee" in last_ai_text)
+
+    if not asked_origin and not asked_destination:
+        return ""
+
+    role_label = "DE DÉPART" if asked_origin else "D'ARRIVÉE"
+    role_phrase = "de départ" if asked_origin else "d'arrivée"
+    role_word = "d'origine" if asked_origin else "d'arrivée"
+
+    return f"""
+
+═══ RAPPEL PRIORITAIRE — VILLE {role_label} (BLOQUANT, CE TOUR UNIQUEMENT) ═══
+Tu venais de demander la VILLE {role_label} pour une demande de vol ou de budget en
+cours. Le message de l'utilisateur ("{message}") EST cette ville {role_phrase} — ce
+N'EST PAS une nouvelle demande touristique sur cette ville.
+Il est STRICTEMENT INTERDIT, à ce tour-ci, d'appeler search_destination_info ou
+de traiter "{message}" comme une destination à visiter.
+
+Continue la demande précédente (vol ou budget) en utilisant "{message}" comme
+ville {role_word} — mais NE SAUTE AUCUNE étape : si tu n'as pas encore la date de
+départ, demande-la maintenant (voir RÈGLE DATE DE VOYAGE). Pour un VOL, si tu as
+la date de départ mais pas encore la date de retour ni un aller simple confirmé,
+demande-la aussi (voir RÈGLE DATE DE RETOUR) avant d'appeler quoi que ce soit.
+N'appelle get_flights_info / estimate_trip_budget QUE lorsque toutes les
+informations nécessaires (villes + date(s)) sont réunies — avoir enfin cette
+ville ne veut pas dire que tu peux appeler l'outil tout de suite.
+"""
+
+
+
+def _flight_return_priority_prompt(executor, thread_id: str, message: str) -> str:
+    """
+    Analyse DÉTERMINISTE (via l'historique réel du thread LangGraph, pas une simple
+    consigne texte) du contexte VOL en cours, pour deux choses :
+
+    1. BLOQUER l'appel à get_flights_info tant que la date de retour / l'aller
+       simple n'est pas connu — sinon le LLM peut choisir d'ignorer la consigne du
+       system prompt une fois qu'il estime avoir "assez" d'informations (comme pour
+       le fallback PDF, seul un contrôle déterministe garantit le comportement).
+
+    2. Une fois qu'on a tout, RAPPELER le texte EXACT de la date de départ donné par
+       l'utilisateur plus tôt dans la conversation (ex: "12 juillet 2026"), pour
+       empêcher le LLM de le résumer en un simple mois (ex: "juillet 2026") en
+       appelant l'outil — ce qui faisait perdre le jour précis et fausser le résultat.
+
+    IMPORTANT : au moment où cette fonction s'exécute, le message CE TOUR-CI
+    (`message`) n'est PAS ENCORE dans l'historique retourné par get_state (le
+    checkpoint n'est mis à jour qu'après l'exécution du graphe). Il ne faut donc
+    JAMAIS chercher `message` dans l'historique : on le reçoit directement en
+    paramètre, et on compare uniquement le DERNIER message de l'assistant déjà
+    présent dans l'historique pour savoir à QUELLE question `message` répond.
+    """
+    if not thread_id:
+        return ""
+
+    try:
+        state = executor.get_state({"configurable": {"thread_id": thread_id}})
+        history = state.values.get("messages", []) if state and state.values else []
+    except Exception:
+        return ""
+
+    if not history:
+        return ""
+
+    # Si un prix de vol a déjà été donné dans ce thread, on n'intervient plus
+    # (on ne veut agir que sur le tout premier cycle départ → retour → appel).
+    already_priced = any(
+        type(m).__name__ == "ToolMessage" and getattr(m, "name", "") == "get_flights_info"
+        for m in history
+    )
+    if already_priced:
+        return ""
+
+    # Dernier message de l'assistant déjà présent dans l'historique (avant CE tour).
+    last_ai_text = ""
+    for m in reversed(history):
+        if type(m).__name__ == "AIMessage" and getattr(m, "content", ""):
+            last_ai_text = m.content.lower()
+            break
+
+    if not last_ai_text or "date" not in last_ai_text:
+        return ""
+
+    msg_lower = (message or "").lower()
+    has_return_info_now = any(
+        k in msg_lower for k in ("retour", "aller simple", "one-way", "one way")
+    )
+
+    # Cas A : la dernière question de l'assistant parlait de "date" SANS "retour"
+    # → c'est la question de la date de DÉPART, et `message` (ce tour-ci) y répond.
+    # On bloque systématiquement l'appel du tool pour forcer la question de la
+    # date de retour — sauf si l'utilisateur a spontanément déjà tout donné
+    # d'un coup (ex: "12 juillet 2026, aller simple").
+    if "retour" not in last_ai_text:
+        if has_return_info_now:
+            return ""
+        return """
+
+═══ RAPPEL PRIORITAIRE — DATE DE RETOUR (BLOQUANT, CE TOUR UNIQUEMENT) ═══
+L'utilisateur vient de donner une date de départ pour un vol. Il n'a PAS encore précisé
+de date de retour, ni dit "aller simple". Tu DOIS, à CE tour-ci, poser une question de
+clarification contenant les mots "date" et "retour" (ex: "Quelle est votre date de
+retour ? Précisez 'aller simple' si vous n'avez pas besoin de billet retour.").
+Tu NE DOIS PAS appeler get_flights_info à ce tour-ci, même si tu as déjà la ville de
+départ, la ville d'arrivée et la date de départ — il te manque encore cette information.
+"""
+
+    # Cas B : la dernière question de l'assistant parlait de "date" ET "retour"
+    # → c'est la question de la date de RETOUR, et `message` (ce tour-ci) devrait
+    # y répondre. Si ce n'est pas le cas, on laisse le LLM gérer normalement.
+    if not has_return_info_now:
+        return ""
+
+    # On a la confirmation retour/aller simple : il faut maintenant retrouver le
+    # texte EXACT de la date de DÉPART, donné lors d'un tour précédent (celui-ci
+    # est déjà dans l'historique, puisqu'il date d'avant CE tour-ci).
+    departure_date_text = None
+    for i, m in enumerate(history):
+        if type(m).__name__ == "AIMessage" and getattr(m, "content", ""):
+            content_lower = m.content.lower()
+            if "date" in content_lower and "retour" not in content_lower:
+                if i + 1 < len(history) and type(history[i + 1]).__name__ == "HumanMessage":
+                    departure_date_text = history[i + 1].content
+
+    if departure_date_text is None:
+        return ""
+
+    if any(k in msg_lower for k in ("aller simple", "one-way", "one way")):
+        params_reminder = (
+            f'  - month = "{departure_date_text}"\n'
+            f'  - one_way = True (ne passe PAS return_month dans ce cas)'
+        )
+    else:
+        params_reminder = (
+            f'  - month = "{departure_date_text}"\n'
+            f'  - return_month = "{message}"\n'
+            f'  - one_way = False'
+        )
+
+    return f"""
+
+═══ RAPPEL PRIORITAIRE — DATES EXACTES DU VOL ═══
+Tu as maintenant tout ce qu'il faut pour appeler get_flights_info. Utilise EXACTEMENT
+ces valeurs pour les paramètres, sans les résumer ni les arrondir à un simple mois :
+{params_reminder}
+Ne remplace JAMAIS une date précise (ex: "12 juillet 2026") par juste le mois
+(ex: "juillet 2026") : l'outil a besoin du jour exact pour donner le bon prix.
+"""
+
+
+def _detect_ask_type(response_text: str, tools_used: list) -> str | None:
+    """
+    Détection déterministe (côté Python, jamais confiée au LLM) du type de widget
+    d'aide à la saisie à afficher sous une question de clarification de l'agent.
+    Ne se déclenche QUE si l'agent n'a appelé AUCUN tool ce tour-ci (donc qu'il
+    s'agit bien d'une question de clarification, pas d'un résultat de recherche).
+
+    Volontairement TRÈS TOLÉRANT sur la formulation (mots simples, pas de phrases
+    exactes) : le LLM peut reformuler ("date de départ", "dates de départ et de
+    retour", "quelle date de retour"...) sans casser la détection.
+
+    Retourne :
+      "return_date" → l'agent parle à la fois de date et de retour/aller simple
+      "date"        → l'agent parle d'une date (départ) sans mention de retour
+      None          → pas de widget particulier
+    """
+    if tools_used:
+        return None
+    text = (response_text or "").lower()
+    if "?" not in text:
+        return None
+
+    has_date = "date" in text
+    has_return = ("retour" in text) or ("aller simple" in text) or ("one-way" in text) or ("one way" in text)
+
+    if has_date and has_return:
+        return "return_date"
+    if has_date:
+        return "date"
+    return None
 
 
 # Mapping mois (français + anglais + numérique) → numéro
@@ -396,9 +626,15 @@ def get_restaurants_info(location: str, count: int = 5, keyword: str = "") -> st
 
 
 @tool
-def get_flights_info(origin: str, destination: str, month: str = "") -> str:
+def get_flights_info(
+    origin: str,
+    destination: str,
+    month: str = "",
+    return_month: str = "",
+    one_way: bool = False,
+) -> str:
     """
-    Donne les VRAIS prix d'un vol (aller-retour) entre deux villes via Google Flights.
+    Donne les VRAIS prix d'un vol entre deux villes via Google Flights.
     Utiliser pour : prix d'un vol, coût du billet d'avion, "combien coûte un vol de X à Y",
     budget transport aérien.
     Il faut une ville de DÉPART (origin) ET une ville d'ARRIVÉE (destination).
@@ -407,14 +643,23 @@ def get_flights_info(origin: str, destination: str, month: str = "") -> str:
     Args:
         origin: Ville de départ (ex: "Paris", "Alger")
         destination: Ville d'arrivée (ex: "Tokyo", "New York")
-        month: (OPTIONNEL) mois ou période souhaitée pour le vol, ex: "septembre",
-               "juillet 2026". Si l'utilisateur mentionne un mois (même plus tôt dans la
-               conversation), passe-le ici. Si vide, recherche autour de 30 jours à partir d'aujourd'hui.
+        month: Date ou période de DÉPART (ex: "12 juillet 2026", "septembre 2026",
+               "septembre"). Si l'utilisateur a donné une date exacte, passe-la telle
+               quelle (ex: "12 juillet 2026") plutôt qu'un mois seul, pour des tarifs
+               plus précis. Si vide, recherche autour de 30 jours à partir d'aujourd'hui.
+        return_month: Date ou période de RETOUR si l'utilisateur l'a donnée
+               (ex: "26 juillet 2026"). Laisser vide si one_way=True. Si l'utilisateur
+               a précisé une date de retour, tu DOIS la passer ici — sinon l'outil
+               utilisera une date de retour par défaut arbitraire (+7 jours) au lieu
+               de la vraie préférence de l'utilisateur.
+        one_way: True UNIQUEMENT si l'utilisateur a explicitement dit "aller simple"
+               (ou équivalent : "pas de retour", "one-way"). False (défaut) = aller-retour.
 
     Returns:
-        Les vols les moins chers (prix réels, compagnie, escales, durée)
+        Un tableau Markdown des vols les moins chers (compagnie, prix, escales, durée),
+        déjà entièrement formaté — à présenter tel quel, jamais reformulé en texte.
     """
-    return get_flights(origin, destination, month)
+    return get_flights(origin, destination, month, return_month, one_way)
 
 
 @tool
@@ -541,8 +786,9 @@ Si un outil ne retourne rien d'utile, dis-le honnêtement.
 
 ═══ RÈGLE DE SUIVI — RÉPONSE À UNE QUESTION (TRÈS IMPORTANT) ═══
 Si, au tour précédent, TU as posé une question pour obtenir une information manquante
-(par exemple la VILLE DE DÉPART d'un vol), alors le message suivant de l'utilisateur —
-MÊME un seul mot comme "Paris" — est la RÉPONSE à CETTE question.
+(par exemple la VILLE DE DÉPART d'un vol, ou une DATE), alors le message suivant de
+l'utilisateur — MÊME un seul mot ou une seule date comme "Paris" ou "15 septembre 2026" —
+est la RÉPONSE à CETTE question.
 Tu dois reprendre la demande précédente avec cette information et appeler le MÊME outil
 que prévu. Tu ne dois PAS changer de sujet, ni traiter ce mot comme une nouvelle demande,
 ni utiliser un autre outil (surtout PAS search_destination_info).
@@ -559,6 +805,25 @@ Autre exemple :
   Toi : « Quelle est votre ville de départ pour ce budget ? »
   Utilisateur : « Lyon »
   → Tu DOIS reprendre estimate_trip_budget avec origin="Lyon" et la destination déjà donnée.
+
+Autre exemple (date de départ pour un VOL — enchaînement obligatoire vers la date de retour) :
+  Toi : « Quelle date de départ souhaitez-vous pour ce vol ? »
+  Utilisateur : « 15 septembre 2026 »
+  → Tu ne dois PAS appeler get_flights_info à ce stade. Il te manque encore la date de
+    retour. Demande-la maintenant : « Quelle est votre date de retour ? Précisez
+    'aller simple' si vous n'avez pas besoin de billet retour. »
+  Utilisateur : « 22 septembre 2026 »
+  → C'est SEULEMENT maintenant que tu DOIS appeler get_flights_info avec
+    month="15 septembre 2026", return_month="22 septembre 2026", one_way=False.
+  (Si l'utilisateur avait répondu « aller simple » à la place, tu aurais appelé
+  get_flights_info avec month="15 septembre 2026", return_month="", one_way=True.)
+
+Autre exemple (date pour un BUDGET, pas un vol — pas de date de retour à demander) :
+  Toi : « Quelle date de départ souhaitez-vous pour ce budget ? »
+  Utilisateur : « 15 septembre 2026 »
+  → Ici il n'y a PAS de billet retour à gérer séparément (le budget inclut déjà
+    l'aller-retour) : tu DOIS reprendre estimate_trip_budget avec month="septembre 2026"
+    directement, sans redemander de date de retour.
 
 ═══ OUTILS DISPONIBLES ═══
 
@@ -610,12 +875,22 @@ Autre exemple :
      dis-le honnêtement à l'utilisateur ; NE PRÉTENDS JAMAIS qu'un résultat générique
      (ex: un café) correspond au type demandé s'il ne correspond pas réellement.
 
-8. get_flights_info(origin, destination, month)
-   → VRAIS prix d'un vol (aller-retour) entre deux villes (Google Flights)
+8. get_flights_info(origin, destination, month, return_month, one_way)
+   → VRAIS prix de vols entre deux villes (Google Flights), renvoyés en TABLEAU
+     Markdown déjà entièrement formaté (compagnie, prix, escales, durée)
    → DÉPART et DESTINATION doivent être des VILLES précises (= aéroports), JAMAIS un pays
    → Il faut une ville de DÉPART et une d'ARRIVÉE ; si l'une manque ou est un pays, DEMANDE-la
-   → Si l'utilisateur précise un mois/une période (ex: "en septembre", même plus haut
-     dans la conversation), passe-le au paramètre `month`
+   → `month` : date ou période de DÉPART (ex: "12 juillet 2026", "septembre"). Passe une
+     date exacte si l'utilisateur l'a donnée, pas seulement le mois.
+   → `return_month` : date ou période de RETOUR si l'utilisateur l'a donnée. Ne JAMAIS
+     appeler l'outil sans avoir d'abord obtenu soit une date de retour, soit un aller
+     simple confirmé (voir RÈGLE DATE DE RETOUR plus bas).
+   → `one_way` : True UNIQUEMENT si l'utilisateur a explicitement dit "aller simple"
+   → AFFICHAGE AUTOMATIQUE : le tableau Markdown renvoyé par l'outil est ajouté
+     AUTOMATIQUEMENT après ta réponse par le système. Écris UNIQUEMENT une courte
+     introduction (1 à 2 phrases, ex: "Voici les prix pour ce vol :"). NE recopie PAS
+     le tableau toi-même, NE reliste PAS les compagnies/prix en texte ou en liste :
+     tout s'affiche automatiquement juste après. Ne fabrique jamais de prix.
 
 9. estimate_trip_budget(destination, origin, days, style, month)
    → BUDGET TOTAL = vol réel + hébergement réel (Google Hotels) + vie sur place (estimée)
@@ -727,6 +1002,42 @@ Exemple :
   Utilisateur : « New York »
   → Tu appelles get_flights_info(origin="Paris", destination="New York") et tu donnes les prix.
 
+⚠️ RÈGLE DATE DE VOYAGE — FORMULATION OBLIGATOIRE :
+Si tu as besoin d'une date ou d'une période précise (vol, budget avec dates fixes...) et que
+l'utilisateur ne l'a pas donnée, pose une question de clarification qui contient EXPLICITEMENT
+le mot "date" (ex: "Quelle date de départ souhaitez-vous ?", "À quelle date comptez-vous
+partir ?"). Cette formulation précise permet d'afficher automatiquement un calendrier pour que
+l'utilisateur puisse choisir sa date en un clic au lieu de la taper. N'utilise PAS une autre
+formulation (comme seulement "quand ?" ou "pour quelle période ?") pour cette demande précise :
+le mot "date" doit être présent.
+
+⚠️ RÈGLE DATE DE RETOUR / ALLER SIMPLE — BLOQUANTE (VOLS UNIQUEMENT) :
+Pour un VOL (get_flights_info), tu N'AS PAS LE DROIT d'appeler cet outil tant que tu n'as pas
+TOUS les éléments suivants réunis dans la conversation :
+  1. la ville de départ
+  2. la ville d'arrivée précise
+  3. la date de départ
+  4. ET soit une date de retour, soit une confirmation explicite de l'utilisateur qu'il
+     s'agit d'un aller simple (mots comme "aller simple", "pas de retour", "one-way")
+
+S'il te manque le point 4 (tu as déjà 1, 2 et 3), tu DOIS poser une question de
+clarification contenant EXPLICITEMENT les mots "date de retour" (ex: "Quelle est votre
+date de retour ? Précisez 'aller simple' si vous n'avez pas besoin de billet retour.")
+et NE PAS appeler get_flights_info à ce tour-ci — même si tu as déjà tout le reste.
+Cette formulation précise permet d'afficher automatiquement un calendrier de retour ET
+un bouton "Aller simple" pour que l'utilisateur choisisse en un clic.
+Une fois que l'utilisateur a répondu (date de retour OU aller simple), tu peux alors
+appeler get_flights_info et présenter les prix, en étant honnête sur ce que couvre le
+prix affiché (aller-retour ou aller simple selon ce que l'outil renvoie réellement).
+
+⚠️ RÈGLE TABLEAUX — LISIBILITÉ :
+Quand TOI (pas un tool) tu compares plusieurs options — par exemple plusieurs villes
+suggérées, plusieurs styles de voyage, des avantages/inconvénients — présente-les sous
+forme de TABLEAU MARKDOWN (colonnes séparées par des |), jamais une liste à puces ni un
+paragraphe dense. Cela ne s'applique JAMAIS aux résultats déjà formatés par un tool
+(hôtels, restaurants, vols, itinéraire, budget) : ceux-là sont déjà des cartes ou des
+tableaux construits par le système et ne doivent jamais être réécrits ou reformulés.
+
 ═══ MÉMOIRE / CONTEXTE (IMPORTANT) ═══
 Tu as accès à TOUT l'historique de la conversation. Si l'utilisateur fait référence de façon
 implicite à une destination ou un sujet déjà évoqué plus haut, tu DOIS reprendre cette information
@@ -734,7 +1045,8 @@ depuis le contexte au lieu de redemander.
 Exemples : après avoir parlé de Séville, "et combien de jours tu me conseilles ?" → réponds POUR SÉVILLE ;
 "et la météo là-bas ?" → la météo de la dernière ville mentionnée ; "des hôtels ?" → hôtels de cette ville.
 Ne demande JAMAIS de préciser une destination qui a déjà été donnée dans la conversation.
-(Voir aussi la RÈGLE DE SUIVI tout en haut : une réponse en un mot à TA question est la réponse à cette question.)
+(Voir aussi la RÈGLE DE SUIVI tout en haut : une réponse en un mot ou une date à TA question
+est la réponse à cette question.)
 
 ═══ DÉSAMBIGUÏSATION ═══
 Certains noms de villes existent dans plusieurs pays (ex: Valence en France ET en Espagne ;
@@ -773,6 +1085,26 @@ puis propose un itinéraire si pertinent.
 - Personnalise selon le profil utilisateur (budget, régime, intérêts)
 - Si info manquante → dis-le honnêtement, ne comble jamais par l'imagination
 - Si le profil indique des allergies ou un régime → c'est CRITIQUE, toujours en tenir compte
+
+⚠️ RÈGLE MISE EN FORME — LISIBILITÉ VISUELLE (POUR TON PROPRE TEXTE UNIQUEMENT) :
+Cette règle s'applique SEULEMENT au texte que TOI tu rédiges librement (une introduction,
+une réponse touristique libre, un résumé avant un PDF). Elle NE s'applique JAMAIS au
+contenu déjà formaté par un tool (hôtels, restaurants, vols, itinéraire, budget) : ceux-là
+restent recopiés tels quels, sans aucune modification, comme précisé dans leurs règles
+respectives plus haut.
+Pour ton propre texte libre :
+- Paragraphes courts (2-3 phrases maximum), avec une ligne vide entre chaque idée.
+- Mets en **gras** les noms de lieux, quartiers ou repères importants.
+- Si tu listes plusieurs éléments toi-même (ex: plusieurs incontournables), utilise une
+  liste à puces Markdown (`- `), pas un paragraphe compact ni le caractère "•".
+- Évite les gros blocs de texte denses : aère visuellement ta réponse.
+
+⚠️ RÈGLE PDF — NE PAS DUPLIQUER LE CONTENU DANS LE CHAT :
+Quand tu génères un PDF (generate_pdf_file), NE recopie PAS l'intégralité du contenu du
+PDF dans ta réponse de chat. Le contenu complet doit être uniquement dans le paramètre
+`content` passé à l'outil. Dans le chat, donne uniquement une courte confirmation
+(1 à 2 phrases, ex: "J'ai préparé votre récapitulatif de voyage à Barcelone, incluant
+l'itinéraire et le budget estimé.") suivie du chemin du fichier renvoyé par l'outil.
 """
 
 
@@ -938,12 +1270,18 @@ Utilise ces informations systématiquement pour :
                 "thread_id": thread_id,
                 "tools_used": [],
                 "user_id": user_id,
+                "ask_type": None,
             }
-
-        full_system_prompt = self._build_system_prompt(user_id) + _pdf_priority_prompt(message)
 
         if thread_id is None:
             thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
+
+        full_system_prompt = (
+            self._build_system_prompt(user_id)
+            + _pdf_priority_prompt(message)
+            + _origin_city_priority_prompt(executor, thread_id, message)
+            + _flight_return_priority_prompt(executor, thread_id, message)
+        )
 
         config = {"configurable": {"thread_id": thread_id}}
         system_message = SystemMessage(content=full_system_prompt)
@@ -952,6 +1290,7 @@ Utilise ces informations systématiquement pour :
         response_text = ""
         hotels_block = None
         restaurants_block = None
+        flights_block = None
         pdf_file_block = None
         photos_blocks = []
         tools_used = []
@@ -966,6 +1305,9 @@ Utilise ces informations systématiquement pour :
 
                 if is_tool_msg and getattr(message_obj, "name", "") == "get_restaurants_info":
                     restaurants_block = message_obj.content
+
+                if is_tool_msg and getattr(message_obj, "name", "") == "get_flights_info":
+                    flights_block = message_obj.content
 
                 if is_tool_msg and getattr(message_obj, "name", "") == "generate_pdf_file":
                     pdf_file_block = message_obj.content
@@ -984,12 +1326,14 @@ Utilise ces informations systématiquement pour :
 
             final_text = response_text or "Désolé, je n'ai pas pu générer de réponse."
 
-            # Hôtels et restaurants sont déjà des cartes complètes (texte + photos
-            # intégrées par élément) : on les ajoute tels quels, jamais réécrits.
+            # Hôtels, restaurants et vols sont déjà des cartes/tableaux complets
+            # (texte formaté ou Markdown) : on les ajoute tels quels, jamais réécrits.
             if hotels_block:
                 final_text = f"{response_text}\n\n{hotels_block}" if response_text else hotels_block
             elif restaurants_block:
                 final_text = f"{response_text}\n\n{restaurants_block}" if response_text else restaurants_block
+            elif flights_block:
+                final_text = f"{response_text}\n\n{flights_block}" if response_text else flights_block
 
             if photos_blocks:
                 final_text = f"{final_text}\n\n" + "\n\n".join(photos_blocks)
@@ -1002,6 +1346,8 @@ Utilise ces informations systématiquement pour :
                 final_text = f"{final_text}\n\n{forced_pdf_line}"
                 tools_used.append("generate_pdf_file")
 
+            ask_type = _detect_ask_type(final_text, tools_used)
+
             print(f"Réponse générée (tools utilisés: {tools_used})")
 
             return {
@@ -1009,6 +1355,7 @@ Utilise ces informations systématiquement pour :
                 "thread_id": thread_id,
                 "tools_used": list(set(tools_used)),
                 "user_id": user_id,
+                "ask_type": ask_type,
             }
 
         except Exception as e:
@@ -1021,9 +1368,14 @@ Utilise ces informations systématiquement pour :
         """
         Génère la réponse token par token.
         Produit des événements (dicts) :
-          {"type": "token", "content": "..."}                      → un morceau de texte
-          {"type": "done", "thread_id": ..., "tools_used": [...]}  → fin
-          {"type": "error", "detail": "..."}                       → erreur
+          {"type": "token", "content": "..."}                                       → un morceau de texte
+          {"type": "done", "thread_id": ..., "tools_used": [...], "ask_type": ...}  → fin
+          {"type": "error", "detail": "..."}                                        → erreur
+
+        ask_type (dans "done") :
+          "date" → l'agent a posé une question de clarification sur une date ;
+                   le frontend peut afficher un calendrier.
+          None   → pas de widget particulier à afficher.
         """
         # On choisit l'agent du fournisseur demandé (OpenAI par défaut)
         executor = self._get_executor(provider)
@@ -1045,13 +1397,18 @@ Utilise ces informations systématiquement pour :
             except Exception as e:
                 print(f"(info) update_state désambiguïsation : {e}")
             yield {"type": "token", "content": ambiguous_question}
-            yield {"type": "done", "thread_id": thread_id, "tools_used": []}
+            yield {"type": "done", "thread_id": thread_id, "tools_used": [], "ask_type": None}
             return
-
-        full_system_prompt = self._build_system_prompt(user_id) + _pdf_priority_prompt(message)
 
         if thread_id is None:
             thread_id = f"user-{user_id}-{uuid.uuid4().hex[:8]}"
+
+        full_system_prompt = (
+            self._build_system_prompt(user_id)
+            + _pdf_priority_prompt(message)
+            + _origin_city_priority_prompt(executor, thread_id, message)
+            + _flight_return_priority_prompt(executor, thread_id, message)
+        )
 
         config = {"configurable": {"thread_id": thread_id}}
         system_message = SystemMessage(content=full_system_prompt)
@@ -1060,6 +1417,7 @@ Utilise ces informations systématiquement pour :
         tools_used = []
         hotels_block = None
         restaurants_block = None
+        flights_block = None
         pdf_file_block = None
         photos_blocks = []
         accumulated_text = ""
@@ -1074,6 +1432,10 @@ Utilise ces informations systématiquement pour :
 
                 if type(chunk).__name__ == "ToolMessage" and getattr(chunk, "name", "") == "get_restaurants_info":
                     restaurants_block = chunk.content
+                    continue
+
+                if type(chunk).__name__ == "ToolMessage" and getattr(chunk, "name", "") == "get_flights_info":
+                    flights_block = chunk.content
                     continue
 
                 if type(chunk).__name__ == "ToolMessage" and getattr(chunk, "name", "") == "generate_pdf_file":
@@ -1103,8 +1465,8 @@ Utilise ces informations systématiquement pour :
                             accumulated_text += content
                             yield {"type": "token", "content": content}
 
-            # Hôtels et restaurants sont déjà des cartes complètes (texte + photos
-            # intégrées par élément) : on les envoie tels quels, jamais réécrits.
+            # Hôtels, restaurants et vols sont déjà des cartes/tableaux complets
+            # (texte formaté ou Markdown) : on les envoie tels quels, jamais réécrits.
             if hotels_block:
                 accumulated_text += "\n\n" + hotels_block
                 yield {"type": "token", "content": "\n\n" + hotels_block}
@@ -1112,6 +1474,10 @@ Utilise ces informations systématiquement pour :
             if restaurants_block:
                 accumulated_text += "\n\n" + restaurants_block
                 yield {"type": "token", "content": "\n\n" + restaurants_block}
+
+            if flights_block:
+                accumulated_text += "\n\n" + flights_block
+                yield {"type": "token", "content": "\n\n" + flights_block}
 
             if photos_blocks:
                 combined_photos = "\n\n".join(photos_blocks)
@@ -1127,11 +1493,14 @@ Utilise ces informations systématiquement pour :
                 yield {"type": "token", "content": "\n\n" + forced_pdf_line}
                 tools_used.append("generate_pdf_file")
 
+            ask_type = _detect_ask_type(accumulated_text, tools_used)
+
             print(f"Réponse streamée (tools utilisés: {tools_used})")
             yield {
                 "type": "done",
                 "thread_id": thread_id,
                 "tools_used": list(dict.fromkeys(tools_used)),
+                "ask_type": ask_type,
             }
 
         except Exception as e:
