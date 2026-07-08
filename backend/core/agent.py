@@ -364,7 +364,7 @@ def get_hotels_info(city: str) -> str:
 
 
 @tool
-def get_restaurants_info(location: str, count: int = 5) -> str:
+def get_restaurants_info(location: str, count: int = 5, keyword: str = "") -> str:
     """
     Recherche des restaurants et cafés RÉELS près d'un lieu (où manger, gastronomie).
     OBLIGATOIRE pour toute question sur : restaurants, cafés, où manger, gastronomie,
@@ -378,12 +378,21 @@ def get_restaurants_info(location: str, count: int = 5) -> str:
                   PAS seulement "Paris".
         count: Nombre de restaurants demandé par l'utilisateur (ex: 2, 5). Défaut 5.
                Si l'utilisateur dit "2 restaurants", passe count=2.
+        keyword: Type de cuisine ou de lieu si l'utilisateur le précise
+                 (ex: "asiatique", "japonais", "italien", "libanais", "végétarien",
+                 "coffee shop", "brunch", "pizzeria", "salon de thé"). Laisser vide
+                 pour une recherche générale sans filtre. TOUJOURS remplir ce champ
+                 dès que l'utilisateur mentionne un type de cuisine ou de restaurant
+                 précis — sinon le filtre est ignoré et des résultats hors sujet
+                 (ex: un café générique) peuvent être renvoyés à la place.
 
     Returns:
         Liste de restaurants/cafés réels (cartes : prix, note, menu, photos, Maps) +
-        conseils gastronomie (Wikivoyage). La liste s'affiche automatiquement.
+        conseils gastronomie (Wikivoyage). Si un type/cuisine précis a été demandé et
+        qu'aucun résultat ne correspond, l'outil le dit honnêtement au lieu de renvoyer
+        des lieux hors sujet. La liste s'affiche automatiquement.
     """
-    return get_restaurants(location, count)
+    return get_restaurants(location, count, keyword)
 
 
 @tool
@@ -584,13 +593,22 @@ Autre exemple :
 6. get_country_info(country_name)
    → Infos officielles sur un PAYS (capitale, monnaie, langue, population)
 
-7. get_restaurants_info(city)
-   → Restaurants et cafés RÉELS d'une ville (où manger, gastronomie)
+7. get_restaurants_info(location, count, keyword)
+   → Restaurants et cafés RÉELS près d'un lieu (où manger, gastronomie)
    → L'outil fournit, quand disponible : prix, note Google, téléphone, site, lien MENU,
      lien Google Maps et plusieurs PHOTOS. Présente-les tels quels et GARDE tous les liens.
+   → `keyword` : dès que l'utilisateur précise un TYPE ou une CUISINE (ex: "asiatique",
+     "japonais", "italien", "libanais", "végétarien", "coffee shop", "brunch", "pizzeria",
+     "salon de thé"), tu DOIS le passer dans `keyword`. Si tu ne le fais pas, le filtre
+     est ignoré et l'outil peut renvoyer des lieux hors sujet (ex: un café générique en
+     réponse à une demande de cuisine asiatique). Laisser `keyword` vide UNIQUEMENT si
+     l'utilisateur n'a précisé aucun type/cuisine.
    → Le lien Menu vient du site du resto ; s'il manque pour une adresse, oriente vers
      le site ou Google Maps pour cette adresse
    → NE JAMAIS inventer de noms de restaurants, de prix, de notes ou de liens
+   → Si l'outil indique qu'aucun résultat ne correspond au type/cuisine demandé,
+     dis-le honnêtement à l'utilisateur ; NE PRÉTENDS JAMAIS qu'un résultat générique
+     (ex: un café) correspond au type demandé s'il ne correspond pas réellement.
 
 8. get_flights_info(origin, destination, month)
    → VRAIS prix d'un vol (aller-retour) entre deux villes (Google Flights)
@@ -620,7 +638,8 @@ Autre exemple :
 - MÉTÉO MAINTENANT / aujourd'hui → get_weather_info
 - MÉTÉO d'un MOIS ou d'une SAISON à venir → get_seasonal_weather_info
 - HÔTELS / BUDGET LOGEMENT seul → get_hotels_info (JAMAIS de mémoire)
-- RESTAURANTS / CAFÉS / OÙ MANGER / GASTRONOMIE → get_restaurants_info (JAMAIS de mémoire)
+- RESTAURANTS / CAFÉS / OÙ MANGER / GASTRONOMIE → get_restaurants_info (JAMAIS de mémoire ;
+  passe le type/cuisine dans `keyword` dès qu'il est précisé, ex: "asiatique")
 - VOL / PRIX DU VOL / BILLET D'AVION → get_flights_info (demande la ville de départ si elle manque ; passe le mois si donné)
 - BUDGET TOTAL / COÛT D'UN VOYAGE / "ça revient à combien" → estimate_trip_budget (demande la ville de départ si elle manque)
 - ITINÉRAIRE / PROGRAMME / PLANNING / "organise mon voyage" → create_travel_plan (recopie son résultat tel quel, UNE SEULE FOIS)
@@ -670,7 +689,7 @@ NE reliste PAS les hôtels toi-même, NE répète PAS les noms un par un, NE rec
 prix, note ou lien photo : tout cela s'affiche tout seul juste après. Ne fabrique jamais
 de nom d'hôtel ou de prix.
 
-⚠️ RÈGLE RESTAURANTS — PRIX, MENU ET PHOTOS :
+⚠️ RÈGLE RESTAURANTS — TYPE/CUISINE, PRIX, MENU ET PHOTOS :
 get_restaurants_info peut renvoyer, pour chaque adresse : une fourchette de prix, une note
 Google, un téléphone, un site, un lien MENU, un lien Google Maps et plusieurs liens PHOTO.
 Reproduis ces éléments tels qu'ils sont renvoyés et CONSERVE tous les liens : ne les
@@ -680,6 +699,11 @@ quand il manque pour une adresse, oriente vers le site ou Google Maps pour celle
 Passe à get_restaurants_info le lieu LE PLUS PRÉCIS donné par l'utilisateur (quartier,
 arrondissement, adresse) — ex. "Paris 12 Nation", PAS seulement "Paris". Si l'utilisateur
 indique un nombre (ex. « 2 restaurants »), passe ce nombre dans le paramètre count.
+DÈS QUE l'utilisateur précise un TYPE ou une CUISINE (ex. "asiatique", "italien",
+"végétarien", "coffee shop"), tu DOIS le passer dans le paramètre `keyword` — sinon
+le filtre est ignoré et des lieux hors sujet peuvent apparaître. Si l'outil indique
+qu'aucun résultat ne correspond à ce type/cuisine, dis-le honnêtement ; ne présente
+JAMAIS un résultat générique comme s'il correspondait au type demandé.
 IMPORTANT — AFFICHAGE AUTOMATIQUE : quand tu utilises get_restaurants_info, la liste
 complète des restaurants (cartes avec photos et menus) est ajoutée AUTOMATIQUEMENT après
 ta réponse par le système. Tu dois donc écrire UNIQUEMENT une courte introduction

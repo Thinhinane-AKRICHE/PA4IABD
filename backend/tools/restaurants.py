@@ -27,6 +27,10 @@ HTTP_HEADERS = {
     "Accept": "text/html,application/xhtml+xml",
 }
 
+# Rayon (m) utilisé pour biaiser la recherche textuelle Google Places
+# sur les coordonnées réelles de l'utilisateur (GPS ou lieu géocodé).
+TEXT_SEARCH_BIAS_RADIUS = 3000.0
+
 
 def search_restaurants(lat: float, lon: float, limit: int = 10, radius: int = 15000):
     """Recherche des restaurants et cafés autour d'une position (catégories Geoapify)."""
@@ -325,11 +329,22 @@ def get_restaurants_data(query: str, limit: int = 10) -> list[dict]:
     return resultats
 
 
-def get_restaurants_data_text(text_query: str, limit: int = 10) -> list[dict]:
+def get_restaurants_data_text(
+    text_query: str,
+    limit: int = 10,
+    lat: float | None = None,
+    lon: float | None = None,
+    bias_radius: float = TEXT_SEARCH_BIAS_RADIUS,
+) -> list[dict]:
     """
     Recherche par TEXTE LIBRE via Google Places Text Search.
     Gère le type / la cuisine : 'café japonais', 'coffee shop', 'restaurant italien',
-    'brunch', 'pizzeria', 'salon de thé', etc.
+    'brunch', 'pizzeria', 'salon de thé', 'asiatique', etc.
+
+    Si lat/lon sont fournis (position réelle de l'utilisateur, GPS ou lieu géocodé),
+    on ajoute un locationBias : le texte seul (« asiatique Paris ») peut sinon renvoyer
+    des résultats dispersés dans toute la ville plutôt qu'à proximité effective.
+
     Une seule requête renvoie déjà prix, note, site, photos. Renvoie la même
     structure que get_restaurants_data.
     """
@@ -351,6 +366,10 @@ def get_restaurants_data_text(text_query: str, limit: int = 10) -> list[dict]:
         "maxResultCount": max(1, min(limit, 20)),
         "languageCode": "fr",
     }
+    if lat is not None and lon is not None:
+        body["locationBias"] = {
+            "circle": {"center": {"latitude": lat, "longitude": lon}, "radius": bias_radius}
+        }
 
     try:
         response = requests.post(url, headers=headers, json=body, timeout=10)
@@ -441,32 +460,62 @@ def get_restaurants_geoapify(query: str, count: int = 10) -> str:
     return format_restaurants_markdown(query, data)
 
 
+def _search_by_keyword(query: str, keyword: str, count: int, coords: tuple[float, float] | None) -> list[dict]:
+    """
+    Essaie plusieurs formulations de la requête textuelle pour maximiser les chances
+    de trouver le type/la cuisine demandé, en biaisant sur la position réelle si connue.
+    """
+    lat, lon = coords if coords else (None, None)
+    candidats = [
+        f"restaurant {keyword} {query}".strip(),
+        f"{keyword} {query}".strip(),
+        f"{keyword} près de {query}".strip(),
+    ]
+    seen = set()
+    for candidate in candidats:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        data = get_restaurants_data_text(candidate, limit=count, lat=lat, lon=lon)
+        if data:
+            return data
+    return []
+
+
 def get_restaurants(query: str, count: int = 10, keyword: str = "") -> str:
     """
     Recherche des restaurants, cafés, coffee shops et salons de thé près d'un lieu.
     À utiliser pour TOUTE demande de lieu où manger ou boire : restaurant, café,
     café shop / coffee shop, salon de thé, brunch, bar, ainsi que les cuisines
-    (japonais, italien, libanais, végétarien...).
+    (japonais, italien, libanais, asiatique, végétarien...).
 
     'query'   = lieu : ville, quartier, arrondissement (« Paris 12 »), adresse, rue,
                 monument / POI (« Opéra Paris »), nom d'hôtel ou texte libre.
     'count'   = nombre de résultats voulu (borné entre 1 et 10).
     'keyword' = type ou cuisine recherché quand l'utilisateur le précise
-                (ex : 'café japonais', 'coffee shop', 'restaurant italien', 'brunch',
-                'pizzeria', 'salon de thé'). Laisser vide pour une recherche générale.
+                (ex : 'café japonais', 'coffee shop', 'restaurant italien', 'asiatique',
+                'brunch', 'pizzeria', 'salon de thé'). Laisser vide pour une recherche générale.
 
-    Stratégie : si 'keyword' est fourni → Google Places Text Search (recherche par type) ;
-    sinon → Geoapify autour du lieu. Repli Wikivoyage (RAG) puis message générique.
+    Stratégie : si 'keyword' est fourni → Google Places Text Search biaisé sur la
+    position réelle du lieu ; sinon → Geoapify autour du lieu.
+
+    IMPORTANT : si une cuisine/type précis est demandé et qu'aucun résultat ne
+    correspond, on ne bascule JAMAIS vers une liste générique non filtrée (ça
+    induirait l'utilisateur en erreur en lui montrant des lieux hors sujet, comme
+    un café ou une pizzeria affichés en réponse à une demande "asiatique").
     """
     count = max(1, min(count, 10))  # borne de sécurité
 
     primary_result = ""
+    keyword_no_match = False
+
     try:
         if keyword:
-            text_query = f"{keyword} {query}".strip()
-            data = get_restaurants_data_text(text_query, limit=count)
+            coords = geocode_location(query)
+            data = _search_by_keyword(query, keyword, count, coords)
             primary_result = format_restaurants_markdown(query, data) if data else ""
-        if not primary_result:
+            keyword_no_match = not data
+        else:
             primary_result = get_restaurants_geoapify(query, count)
     except Exception as e:
         print(f"Recherche restaurants indisponible : {e}")
@@ -500,6 +549,16 @@ def get_restaurants(query: str, count: int = 10, keyword: str = "") -> str:
             response += f"\n\n**Conseils gastronomie (Wikivoyage) :**\n{rag_advice}"
         return response
 
+    elif keyword_no_match:
+        # Un type/cuisine précis a été demandé et rien ne correspond : on le dit
+        # honnêtement plutôt que d'afficher des résultats génériques hors sujet.
+        message = f"Désolé, je n'ai trouvé aucun restaurant « {keyword} » près de {query} pour le moment."
+        if rag_advice:
+            message += f"\n\n**Conseils gastronomie (Wikivoyage) :**\n{rag_advice}"
+        else:
+            message += " Je te conseille de consulter TheFork, Google Maps ou TripAdvisor."
+        return message
+
     elif rag_advice:
         return (
             f"Conseils gastronomie pour {query} (Wikivoyage) :\n\n"
@@ -512,9 +571,3 @@ def get_restaurants(query: str, count: int = 10, keyword: str = "") -> str:
             f"Désolé, je n'ai pas pu récupérer d'informations sur les restaurants près de {query} actuellement. "
             "Je te conseille de consulter TheFork, Google Maps ou TripAdvisor."
         )
-
-
-if __name__ == "__main__":
-    print(get_restaurants("Opéra Paris", count=3, keyword="café shop"))
-    print("\n---\n")
-    print(get_restaurants("Paris", count=3, keyword="café japonais"))
