@@ -428,13 +428,15 @@ def _extract_photos_block(tool_content: str) -> str | None:
 def search_destination_info(destination: str, query: str) -> str:
     """
     Recherche des informations touristiques sur une destination dans Wikivoyage.
-    OBLIGATOIRE pour toute question sur une ville : musées, restaurants, attractions,
-    quartiers, histoire, culture, vie nocturne, que faire, que voir.
+    OBLIGATOIRE pour : que voir, que faire, attractions, musées, monuments, quartiers,
+    histoire, culture, vie nocturne, ambiance.
+    NE PAS utiliser pour les restaurants : pour "où manger", la gastronomie ou les
+    restaurants, utilise get_restaurants_info à la place.
     NE JAMAIS répondre sur une destination sans appeler cet outil d'abord.
 
     Args:
         destination: Nom de la ville (ex: "Marrakech", "Venise", "Tokyo")
-        query: Sujet recherché (ex: "musées", "restaurants", "quartiers")
+        query: Sujet recherché (ex: "musées", "monuments", "quartiers")
 
     Returns:
         Informations touristiques issues de Wikivoyage, avec des photos réelles de la
@@ -828,8 +830,9 @@ Autre exemple (date pour un BUDGET, pas un vol — pas de date de retour à dema
 ═══ OUTILS DISPONIBLES ═══
 
 1. search_destination_info(destination, query)
-   → Infos touristiques sur une VILLE (musées, restos, quartiers, culture, HISTOIRE)
+   → Infos touristiques CULTURELLES sur une VILLE (musées, monuments, quartiers, culture, HISTOIRE)
    → OBLIGATOIRE avant de donner des infos factuelles sur une destination
+   → PAS pour les restaurants : "où manger" / gastronomie → get_restaurants_info
 
 2. get_weather_info(city)
    → Météo ACTUELLE (aujourd'hui, temps réel) UNIQUEMENT
