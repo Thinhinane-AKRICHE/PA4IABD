@@ -4,6 +4,8 @@ RAG Tool de Travel Buddy.
 Tool principal: search_rag(destination, query)
 → Cherche dans Wikivoyage pour n'importe quelle ville.
 → Auto-ingère la ville si elle n'est pas déjà en base.
+→ Repli automatique FR → EN si l'article français est trop pauvre.
+→ Garde-fou anti-hallucination : refuse de renvoyer un contexte trop maigre.
 """
 
 import os
@@ -11,7 +13,7 @@ import re
 from pathlib import Path
 from openai import OpenAI
 from dotenv import load_dotenv
-from utils.wikivoyage_loader import fetch_wikivoyage
+from utils.wikivoyage_loader import fetch_wikivoyage_with_fallback
 import chromadb
 
 
@@ -27,9 +29,13 @@ openai_client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 CHROMA_PATH = os.getenv("CHROMA_PERSIST_DIR", "/app/chroma_db")
 Path(CHROMA_PATH).mkdir(parents=True, exist_ok=True)
 
+# Garde-fou anti-hallucination : nombre minimal de caractères utiles que la
+# recherche doit ramener pour être jugée fiable. En dessous, on préfère dire
+# "je n'ai pas assez d'informations" plutôt que de laisser le modèle broder.
+# Cohérent avec MIN_ARTICLE_CHARS du loader (mesure : Tombouctou FR = 983).
+MIN_CONTEXT_CHARS = 400
+
 # Cache négatif : destinations dont l'ingestion a déjà échoué dans ce process.
-# Évite de retélécharger (et de re-logger une erreur) à chaque requête pour
-# un libellé qui n'existe pas sur Wikivoyage (ex: un nom de quartier).
 _FAILED_DESTINATIONS: set[str] = set()
 
 # Initialisation ChromaDB avec gestion d'erreur
@@ -42,7 +48,6 @@ try:
     print(f"✓ ChromaDB initialisé : {collection.count()} chunks en base")
 except Exception as e:
     print(f"⚠️  Erreur ChromaDB : {e}")
-    # Fallback : créer un nouveau client
     chroma_client = chromadb.PersistentClient(path=CHROMA_PATH)
     collection = chroma_client.get_or_create_collection(
         name="travel_chunks",
@@ -57,22 +62,17 @@ except Exception as e:
 def normalize_destination(destination: str) -> str:
     """
     Ramène un libellé libre vers un titre de ville exploitable par Wikivoyage.
-
-    Wikivoyage indexe des VILLES, pas des quartiers/arrondissements. On retire
-    donc les suffixes de quartier ('Paris 12 Nation' → 'Paris') pour maximiser
-    les chances de trouver un article et éviter de réingérer le même quartier.
+    'Paris 12 Nation' → 'Paris' ; 'Paris, France' → 'Paris'.
     """
     if not destination:
         return destination
 
     d = destination.strip()
 
-    # 'Paris 12', 'Paris 12e', 'Paris 12 Nation', 'Paris 12ème arrondissement' → 'Paris'
     m = re.match(r"^\s*([A-Za-zÀ-ÿ'’\-\s]+?)\s+\d{1,2}(\s|e|ème|er|$)", d)
     if m:
         return m.group(1).strip()
 
-    # 'Paris, France' → 'Paris'
     if "," in d:
         return d.split(",")[0].strip()
 
@@ -80,48 +80,30 @@ def normalize_destination(destination: str) -> str:
 
 
 def chunk_text(text: str, chunk_size: int = 500, overlap: int = 50) -> list:
-    """
-    Découpe un texte en chunks avec overlap pour préserver le contexte.
-
-    Args:
-        text: Le texte à découper
-        chunk_size: Taille cible de chaque chunk (en caractères)
-        overlap: Nombre de caractères qui se chevauchent entre chunks consécutifs
-
-    Returns:
-        Liste de chunks (strings)
-    """
+    """Découpe un texte en chunks avec overlap pour préserver le contexte."""
     words = text.split()
     chunks = []
     current_chunk = []
     current_size = 0
 
     for word in words:
-        # Si on dépasse la taille cible → on ferme le chunk actuel
         if current_size + len(word) > chunk_size:
-            # 1. Sauvegarder le chunk actuel
             chunks.append(" ".join(current_chunk))
 
-            # 2. PRÉPARER L'OVERLAP : garder les DERNIERS mots du chunk précédent
             overlap_words = []
             overlap_size = 0
-
-            # On parcourt le chunk précédent à L'ENVERS
             for w in reversed(current_chunk):
                 if overlap_size + len(w) > overlap:
                     break
-                overlap_words.insert(0, w)  # Insérer au début (ordre normal)
+                overlap_words.insert(0, w)
                 overlap_size += len(w) + 1
 
-            # 3. Le nouveau chunk commence avec ces mots + le mot actuel
             current_chunk = overlap_words + [word]
             current_size = overlap_size + len(word)
         else:
-            # Cas normal : on ajoute le mot au chunk actuel
             current_chunk.append(word)
             current_size += len(word) + 1
 
-    # Ne pas oublier le dernier chunk
     if current_chunk:
         chunks.append(" ".join(current_chunk))
 
@@ -139,18 +121,18 @@ def is_destination_indexed(destination: str) -> bool:
 
 
 def ingest_destination(destination: str) -> int:
-    """Télécharge, chunke, embed et stocke une destination. Retourne le nb de chunks."""
+    """Télécharge (FR, repli EN), chunke, embed et stocke. Retourne le nb de chunks."""
     print(f"\n🔄 Ingestion de {destination}...")
 
     try:
-        # 1. Télécharger depuis Wikivoyage
-        text = fetch_wikivoyage(destination)
+        # 1. Télécharger depuis Wikivoyage AVEC repli anglais si le FR est pauvre
+        text, source_lang = fetch_wikivoyage_with_fallback(destination)
 
         # 2. Chunker
         chunks = chunk_text(text, chunk_size=500)
-        print(f"   ✂️  {len(chunks)} chunks créés")
+        print(f"   ✂️  {len(chunks)} chunks créés (source {source_lang})")
 
-        # 3. Embedder TOUS les chunks en UN SEUL appel (batch = rapide + moins cher)
+        # 3. Embedder TOUS les chunks en UN SEUL appel
         print(f"   🔢 Création des embeddings...")
         response = openai_client.embeddings.create(
             model="text-embedding-3-small",
@@ -158,25 +140,24 @@ def ingest_destination(destination: str) -> int:
         )
         embeddings = [item.embedding for item in response.data]
 
-        # 4. Supprimer les anciens chunks de cette destination (au cas où re-ingestion)
+        # 4. Supprimer les anciens chunks de cette destination (re-ingestion)
         existing = collection.get(where={"destination": destination})
         if existing["ids"]:
             collection.delete(ids=existing["ids"])
 
-        # 5. Stocker dans ChromaDB
+        # 5. Stocker dans ChromaDB (on garde la langue de la source en métadonnée)
         collection.add(
             ids=[f"{destination}_{i}" for i in range(len(chunks))],
             documents=chunks,
             embeddings=embeddings,
-            metadatas=[{"destination": destination} for _ in chunks]
+            metadatas=[{"destination": destination, "lang": source_lang} for _ in chunks]
         )
 
         print(f"   ✅ {len(chunks)} chunks stockés pour {destination}")
         return len(chunks)
 
     except Exception as e:
-        # Cas normal et attendu : le libellé n'a pas d'article Wikivoyage
-        # (quartier, POI, texte libre). On retient l'échec pour ne pas réessayer.
+        # Cas normal et attendu : ni FR ni EN n'ont d'article exploitable.
         _FAILED_DESTINATIONS.add(destination)
         print(f"   ℹ️  Pas d'article Wikivoyage pour '{destination}' — enrichissement ignoré.")
         return 0
@@ -186,35 +167,44 @@ def ingest_destination(destination: str) -> int:
 # LE TOOL — search_rag
 # ============================================================
 
+# Message renvoyé à l'agent quand la base ne contient pas assez de matière.
+# Formulé pour que le modèle NE PUISSE PAS broder autour : il n'y a aucun fait
+# à compléter, seulement une consigne d'honnêteté.
+_INSUFFICIENT = (
+    "DONNÉES INSUFFISANTES : la base ne contient pas assez d'informations "
+    "fiables sur cette destination. Ne fournis AUCUN détail de mémoire "
+    "(monuments, prix, adresses). Indique honnêtement à l'utilisateur que tu "
+    "n'as pas assez d'informations vérifiées sur ce lieu et propose-lui de "
+    "poser une question sur une destination plus documentée."
+)
+
+
+def _total_chars(documents) -> int:
+    """Somme des longueurs des chunks renvoyés par ChromaDB."""
+    if not documents or not documents[0]:
+        return 0
+    return sum(len(d) for d in documents[0] if d)
+
+
 def search_rag(destination: str, query: str, n_results: int = 3) -> dict:
     """
     LE TOOL principal de Travel Buddy.
     Cherche les chunks Wikivoyage les plus pertinents pour une question.
-    Auto-ingère la destination si elle n'est pas déjà en base.
-
-    Returns:
-        dict avec structure compatible avec l'agent
+    Auto-ingère la destination (avec repli EN) si absente de la base.
+    Applique un garde-fou : refuse de renvoyer un contexte trop maigre.
     """
     try:
-        # Normalisation : 'Paris 12 Nation' → 'Paris' (Wikivoyage indexe des villes)
         destination = normalize_destination(destination)
 
-        # Si l'ingestion a déjà échoué pour ce libellé, on ne retente pas.
+        # Ingestion déjà tentée et échouée → dégradation gracieuse
         if destination in _FAILED_DESTINATIONS:
-            return {
-                "documents": [[f"Aucune information Wikivoyage pour {destination}"]],
-                "error": "no_article",
-            }
+            return {"documents": [[_INSUFFICIENT]], "error": "no_article"}
 
         # AUTO-INGESTION si nouvelle destination
         if not is_destination_indexed(destination):
             print(f"⚠️  {destination} n'est pas en base. Ingestion automatique...")
             if ingest_destination(destination) == 0:
-                # Échec d'ingestion (déjà loggé + mis en cache négatif)
-                return {
-                    "documents": [[f"Aucune information Wikivoyage pour {destination}"]],
-                    "error": "no_article",
-                }
+                return {"documents": [[_INSUFFICIENT]], "error": "no_article"}
 
         # Embedder la query
         response = openai_client.embeddings.create(
@@ -230,24 +220,20 @@ def search_rag(destination: str, query: str, n_results: int = 3) -> dict:
             where={"destination": destination}
         )
 
-        # Retourner au format attendu par l'agent
-        if results and "documents" in results and results["documents"]:
-            return {
-                "documents": results["documents"],
-                "error": None
-            }
-        else:
-            return {
-                "documents": [[f"Aucune information trouvée pour {destination}"]],
-                "error": "no_results"
-            }
+        docs = results.get("documents") if results else None
+
+        # GARDE-FOU : si le contexte récupéré est trop maigre, on refuse de le
+        # transmettre. Le modèle recevra la consigne d'honnêteté, pas des miettes.
+        if not docs or _total_chars(docs) < MIN_CONTEXT_CHARS:
+            print(f"   🛡️  Contexte insuffisant pour {destination} "
+                  f"({_total_chars(docs)} car.) — garde-fou activé.")
+            return {"documents": [[_INSUFFICIENT]], "error": "insufficient_context"}
+
+        return {"documents": docs, "error": None}
 
     except Exception as e:
         print(f"❌ Erreur search_rag : {e}")
-        return {
-            "documents": [[f"Erreur lors de la recherche : {str(e)}"]],
-            "error": str(e)
-        }
+        return {"documents": [[f"Erreur lors de la recherche : {str(e)}"]], "error": str(e)}
 
 
 # ============================================================
@@ -255,49 +241,21 @@ def search_rag(destination: str, query: str, n_results: int = 3) -> dict:
 # ============================================================
 if __name__ == "__main__":
     print("=" * 60)
-    print("🚀 TEST RAG COMPLET — Multi-destinations")
-    print("=" * 60)
-
-    # Pré-ingestion des 3 villes principales (skip si déjà fait)
-    villes_principales = ["Paris", "Tokyo", "New York"]
-
-    for ville in villes_principales:
-        if is_destination_indexed(ville):
-            print(f"\n✓ {ville} déjà en base")
-        else:
-            ingest_destination(ville)
-
-    print(f"\n📊 Total dans la collection : {collection.count()} chunks")
-
-    # Tests de recherche
-    print("\n" + "=" * 60)
-    print("🔍 TESTS DE RECHERCHE PAR VILLE")
+    print("🚀 TEST RAG COMPLET — fallback + garde-fou")
     print("=" * 60)
 
     tests = [
-        ("Paris", "Quels musées historiques visiter ?"),
-        ("Tokyo", "Quelles spécialités culinaires goûter ?"),
-        ("New York", "Quels quartiers iconiques voir ?"),
+        ("Paris", "Quels musées historiques visiter ?"),      # riche FR
+        ("Tombouctou", "Que visiter ?"),                      # pauvre FR → repli EN
     ]
 
     for ville, query in tests:
         print(f"\n❓ [{ville}] {query}")
-        result = search_rag(ville, query, n_results=2)
+        result = search_rag(ville, query, n_results=3)
         chunks = result.get("documents", [[]])[0]
+        print(f"   error = {result.get('error')}")
         for i, chunk in enumerate(chunks, 1):
             apercu = chunk.replace("\n", " ")[:130]
             print(f"   {i}. {apercu}...")
 
-    # TEST normalisation quartier
-    print("\n" + "=" * 60)
-    print("🏘️  TEST NORMALISATION QUARTIER — 'Paris 12 Nation'")
-    print("=" * 60)
-    print(f"   normalize_destination('Paris 12 Nation') = {normalize_destination('Paris 12 Nation')!r}")
-    result = search_rag("Paris 12 Nation", "Où manger ?", n_results=2)
-    chunks = result.get("documents", [[]])[0]
-    for i, chunk in enumerate(chunks, 1):
-        apercu = chunk.replace("\n", " ")[:130]
-        print(f"   {i}. {apercu}...")
-
-    print(f"\nTotal final : {collection.count()} chunks dans la base")
-    print("\nTool search_rag fonctionnel pour TOUTES LES VILLES DU MONDE !")
+    print(f"\nTotal dans la collection : {collection.count()} chunks")
