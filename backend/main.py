@@ -1,3 +1,19 @@
+# ⚠️ CE PATCH DOIT ÊTRE LA TOUTE PREMIÈRE CHOSE DU FICHIER,
+# avant même les imports FastAPI. Neon (base Postgres) retourne des adresses
+# IPv6 en plus d'IPv4 ; le réseau ECS/Fargate n'a pas de route IPv6 sortante,
+# ce qui provoque un "Network is unreachable" et bloque toutes les connexions DB.
+# On force ici la résolution DNS à ne renvoyer que des adresses IPv4, pour tout
+# le process (donc pour le pool d'auth ET pour le pool de l'agent LangGraph).
+import socket
+
+_original_getaddrinfo = socket.getaddrinfo
+
+def _getaddrinfo_ipv4_only(host, port, family=0, type=0, proto=0, flags=0):
+    return _original_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+
+socket.getaddrinfo = _getaddrinfo_ipv4_only
+
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -5,8 +21,11 @@ from contextlib import asynccontextmanager
 import logging
 import os
 
-from api.routes import chat, auth, profile, voyages   # ← AJOUT : "voyages"
+from api.routes import chat, auth, profile, voyages
 from api.dependencies import init_db_pool, close_db_pool, get_db_connection, get_pool_stats
+
+# ... reste du fichier inchangé
+
 
 # Configuration du logging
 logging.basicConfig(
@@ -51,7 +70,10 @@ app = FastAPI(
 # CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=[
+    "http://localhost:3000",
+    "https://main.d1xr1dvfb1wwik.amplifyapp.com",
+],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
