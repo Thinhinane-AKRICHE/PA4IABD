@@ -196,7 +196,8 @@ export class TravelBuddyAPI {
     onToken: (text: string) => void,
     onDone: (info: { thread_id: string; tools_used: string[] }) => void,
     onError: (detail: string) => void,
-    provider?: string | null
+    provider?: string | null,
+    coords?: { lat: number; lon: number } | null
   ): Promise<void> {
     const url = `${API_BASE_URL}${API_PREFIX}/chat/stream`;
     const token = this.getToken();
@@ -215,6 +216,8 @@ export class TravelBuddyAPI {
         message,
         thread_id: threadId || null,
         provider: provider || null,
+        lat: coords?.lat ?? null,
+        lon: coords?.lon ?? null,
       }),
     });
 
