@@ -1,0 +1,58 @@
+{
+    "family": "travel-buddy-backend",
+    "networkMode": "awsvpc",
+    "requiresCompatibilities": ["FARGATE"],
+    "cpu": "512",
+    "memory": "1024",
+    "executionRoleArn": "arn:aws:iam::904851777181:role/travel-buddy-execution-role",
+    "containerDefinitions": [
+        {
+            "name": "backend",
+            "image": "904851777181.dkr.ecr.eu-west-3.amazonaws.com/travel-buddy-backend:latest",
+            "essential": true,
+            "portMappings": [
+                {
+                    "containerPort": 8000,
+                    "protocol": "tcp"
+                }
+            ],
+            "secrets": [
+                { "name": "DATABASE_URL", "valueFrom": "arn:aws:secretsmanager:eu-west-3:904851777181:secret:travel-buddy-backend-secrets-4qSsxx:DATABASE_URL::" },
+                { "name": "OPENAI_API_KEY", "valueFrom": "arn:aws:secretsmanager:eu-west-3:904851777181:secret:travel-buddy-backend-secrets-4qSsxx:OPENAI_API_KEY::" },
+                { "name": "GEOAPIFY_API_KEY", "valueFrom": "arn:aws:secretsmanager:eu-west-3:904851777181:secret:travel-buddy-backend-secrets-4qSsxx:GEOAPIFY_API_KEY::" },
+                { "name": "JWT_SECRET_KEY", "valueFrom": "arn:aws:secretsmanager:eu-west-3:904851777181:secret:travel-buddy-backend-secrets-4qSsxx:JWT_SECRET_KEY::" },
+                { "name": "SERPAPI_API_KEY", "valueFrom": "arn:aws:secretsmanager:eu-west-3:904851777181:secret:travel-buddy-backend-secrets-4qSsxx:SERPAPI_API_KEY::" },
+                { "name": "MISTRAL_API_KEY", "valueFrom": "arn:aws:secretsmanager:eu-west-3:904851777181:secret:travel-buddy-backend-secrets-4qSsxx:MISTRAL_API_KEY::" },
+                { "name": "MISTRAL_MODEL", "valueFrom": "arn:aws:secretsmanager:eu-west-3:904851777181:secret:travel-buddy-backend-secrets-4qSsxx:MISTRAL_MODEL::" },
+                { "name": "RESTCOUNTRIES_API_KEY", "valueFrom": "arn:aws:secretsmanager:eu-west-3:904851777181:secret:travel-buddy-backend-secrets-4qSsxx:RESTCOUNTRIES_API_KEY::" },
+                { "name": "ANONYMIZED_TELEMETRY", "valueFrom": "arn:aws:secretsmanager:eu-west-3:904851777181:secret:travel-buddy-backend-secrets-4qSsxx:ANONYMIZED_TELEMETRY::" }
+            ],
+            "mountPoints": [
+                {
+                    "sourceVolume": "chroma-storage",
+                    "containerPath": "/app/chroma_db",
+                    "readOnly": false
+                }
+            ],
+            "logConfiguration": {
+                "logDriver": "awslogs",
+                "options": {
+                    "awslogs-group": "/ecs/travel-buddy-backend",
+                    "awslogs-region": "eu-west-3",
+                    "awslogs-stream-prefix": "ecs",
+                    "awslogs-create-group": "true"
+                }
+            }
+        }
+    ],
+    "volumes": [
+        {
+            "name": "chroma-storage",
+            "efsVolumeConfiguration": {
+                "fileSystemId": "fs-01d919602e7c6e3e7",
+                "rootDirectory": "/",
+                "transitEncryption": "ENABLED"
+            }
+        }
+    ]
+}
