@@ -226,7 +226,6 @@ L'agent choisit dynamiquement quels outils appeler selon la question. Les 10 out
 | `create_travel_plan` (itinéraire) | RAG + LLM dédié (GPT-4.1-nano) | Itinéraire jour par jour ancré dans Wikivoyage |
 | `generate_pdf_file` | ReportLab | Génère un PDF téléchargeable de l'itinéraire |
 
-> Un 11ᵉ outil, `get_trends` (Ticketmaster + Google Trends), existe dans `tools/trends.py` mais n'est pas encore enregistré auprès de l'agent.
 
 Le profil utilisateur (`tools/profile.py`) n'est pas un « tool » appelé par le LLM : il est injecté directement dans le prompt système à chaque requête pour personnaliser les réponses (régime alimentaire, budget habituel, destinations favorites/évitées).
 
@@ -343,7 +342,6 @@ Le JWT est stocké en `localStorage` (pas de cookies) ; la protection des routes
 ## Limitations connues
 
 - L'outil `trends` (Ticketmaster + Google Trends) n'est pas encore enregistré auprès de l'agent.
-- `backend/.env.example` ne liste que 3 variables ; voir le [tableau complet](#variables-denvironnement) pour la liste réelle.
 - Les routes `/api/voyages` utilisent une table `voyages` qui ne correspond pas exactement au schéma `trips` défini dans `init_database.sql` (schéma créé hors migration) — à harmoniser.
 - `backend/db/models.py` / `postgres_manager.py` et `backend/scripts/setup_db.py` forment une couche SQLAlchemy legacy non utilisée par l'API (le vrai setup passe par `init_db.sh` + `init_database.sql`).
 
